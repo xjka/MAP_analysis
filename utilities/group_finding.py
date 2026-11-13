@@ -250,6 +250,27 @@ class Trajectories:
     last_k: np.ndarray = None
     merge_event: np.ndarray = None   # (N, K) bool: a secondary was absorbed into this track between
                                      #   epoch k-1 and k (pos/vel jump to the merger's centre of mass)
+    merged_mass: np.ndarray = None   # (N,) multiplicity this track gained through MERGERS, i.e. the sum of
+                                     #   mult_sec over the Merger nodes on its own main branch (0: grew only by
+                                     #   accretion). Only DIRECT children are summed, so each particle's single
+                                     #   arrival-by-collision is counted once: a secondary's own earlier mergers
+                                     #   are already inside the multiplicity it brings. Independent of min_mult
+                                     #   (it is summed before the cut reparents anything) and of every scan
+                                     #   parameter. mult - merged_mass - (formation multiplicity) is the mass
+                                     #   that arrived as accreted singlets.
+                                     #   CAVEAT: this is exact at the MERGER instants while ``mult`` is sampled at
+                                     #   TIMESLICE nodes, so for a track absorbed shortly after its own last
+                                     #   timeslice the two disagree -- mass it took on in that last interval is in
+                                     #   merged_mass but not in mult[last_k]. Measured on n800 col000 file 0:
+                                     #   merged_mass exceeds the final multiplicity for 44 of 401760 tracks
+                                     #   (0.011%, max ratio 1.68), every one of them a track that was itself
+                                     #   absorbed in the interval. Compare merged_mass against mult at the SAME
+                                     #   epoch, and treat an absorbed track's final interval with care.
+    merge_mult: np.ndarray = None    # (N,) this track's OWN multiplicity at the instant it was absorbed,
+                                     #   read straight off its Merger node's mult_sec (-1: never absorbed)
+    merge_total: np.ndarray = None   # (N,) the merged object's multiplicity just after that merger, off the
+                                     #   same node's mult (-1: never absorbed). The primary's pre-merge
+                                     #   multiplicity is merge_total - merge_mult, exactly.
     row: np.ndarray = None           # (N, K) int32: row in the track's own maplog file of its timeslice node
                                      #   at epoch k (-1: none); file = file_index
 
@@ -361,7 +382,8 @@ def _parse_trees(nt, n_forms, n_mergers):
     return starts[:ntree], sec, (sp == 0 and new_tree)
 
 
-def forest_from_nodes(nt, ts, mult, pos, vel, pid, density, min_mult, rel_vel=None, layout_only=False):
+def forest_from_nodes(nt, ts, mult, pos, vel, pid, density, min_mult, rel_vel=None, layout_only=False,
+                      mult_sec=None):
     """Every track (a MAP between its formation and its absorption/the end) of one node stream.
 
     A track is the run of rows from a branch start to the first Formation after it: the primary child
@@ -435,6 +457,24 @@ def forest_from_nodes(nt, ts, mult, pos, vel, pid, density, min_mult, rel_vel=No
         merge_k=np.where(mrow[keep] >= 0, np.searchsorted(grid, ts[np.maximum(mrow[keep], 0)], side='right'), K),
         density=np.asarray(density)[last_row[keep]].astype(np.float32),
         ids=np.concatenate([np.asarray(pid)[end[keep]].astype(np.int64), ts[end[keep], None].astype(np.int64)], axis=1))
+    if mult_sec is not None:
+        # A track's Merger node carries BOTH multiplicities exactly at the merger instant: mult_sec is
+        # this (secondary) track's own, mult is the merged object's total (abacus tracers.cpp:519,546 --
+        # multiplicity = MAP1->m() + MAP2->m(), the secondary being the lighter of the two). Tracks with
+        # mrow >= 0 are exactly the secondary branches, so mrow indexes each one's own Merger node.
+        mr = mrow[keep]
+        safe = np.maximum(mr, 0)
+        out['merge_mult'] = np.where(mr >= 0, np.asarray(mult_sec)[safe], -1).astype(np.float32)
+        out['merge_total'] = np.where(mr >= 0, np.asarray(mult)[safe], -1).astype(np.float32)
+        # Mass that arrived by collision rather than accretion, per track. Summed over each track's
+        # DIRECT secondaries using the pre-cut ``parent`` (not the reparented ``par``): a secondary
+        # dropped by min_mult has its own children reparented onto its ancestor, and summing those
+        # would count the dropped track's mass twice -- once as itself and again inside what it
+        # brought. Direct children only, off the original parentage, is both exact and cut invariant.
+        sec_b = np.flatnonzero(mrow >= 0)
+        mm = np.zeros(n_all, np.float64)
+        np.add.at(mm, parent[sec_b], np.asarray(mult_sec)[mrow[sec_b]])
+        out['merged_mass'] = mm[keep].astype(np.float32)
     if rel_vel is not None:
         rv = np.full((N, K, 3), np.nan, np.float32)
         rv[owner, gi] = rel_vel[rows]
@@ -446,7 +486,7 @@ def _forest_one_file(f, min_mult, with_rel):
     import asdf
     from abacusnbody.data.read_abacus import read_asdf
     asdf.get_config().validate_on_read = False
-    cols = ['pos', 'vel', 'mult', 'timestep', 'node_type', 'pid', 'density']
+    cols = ['pos', 'vel', 'mult', 'timestep', 'node_type', 'pid', 'density', 'mult_sec']
     if with_rel:
         cols += ['rel_vel', 'rel_vel_healpix']
     t = read_asdf(f, load=cols)
@@ -457,7 +497,8 @@ def _forest_one_file(f, min_mult, with_rel):
                * rel_vel_healpix_lookup[np.asarray(t['rel_vel_healpix'])])
     out = forest_from_nodes(np.asarray(t['node_type']), np.asarray(t['timestep']), np.asarray(t['mult']),
                             np.asarray(t['pos']), np.asarray(t['vel']), np.asarray(t['pid']),
-                            np.asarray(t['density']), min_mult, rel)
+                            np.asarray(t['density']), min_mult, rel,
+                            mult_sec=np.asarray(t['mult_sec']))
     out['header'] = t.meta
     return out
 
@@ -494,7 +535,8 @@ def read_forest(mdir, min_mult=50, with_rel_vel=False, nworkers=8):
         file_index=np.concatenate([np.full(len(r['head_row']), i, np.int32) for i, r in enumerate(res)]),
         rel_vel=cat('rel_vel') if with_rel_vel else None, density=cat('density'),
         parent_track=parent, merge_k=merge_k, first_k=cat('first_k'), last_k=cat('last_k'), merge_event=ev,
-        row=cat('row'))
+        row=cat('row'), merge_mult=cat('merge_mult'), merge_total=cat('merge_total'),
+        merged_mass=cat('merged_mass'))
 
 
 def survivor_at(T, k):
@@ -939,6 +981,26 @@ def candidate_structure(T, orb):
 ST_FAR, ST_INFALL, ST_ORBIT, ST_ORBIT_LOWER = 0, 1, 2, 3        # pair states
 STATUS_NONE, STATUS_CENTRAL, STATUS_INFALLING, STATUS_ORBITING, STATUS_ABSORBED = -1, 0, 1, 2, 3  # per MAP
 
+# ----------------------------------------------------------------------------- the pair table
+#
+# A pair row lives in one of two TIERS, and the whole merger design turns on the difference:
+#
+#   WATCH  (state == ST_FAR).  The tree proposed this pair because the member sits within
+#       ``search_factor`` * R_host, but the row asserts nothing: the member has not come inside
+#       ``track_factor`` * R_host, the row holds no measurement, and it contributes nothing to any
+#       MAP's status. The tree re-proposes it every epoch the two stay close, so a watch row may be
+#       discarded freely -- rebuilding it costs one epoch of buffer and no information. Its only job
+#       is to be present, with a previous radial velocity, at the epoch the member crosses inward.
+#
+#   CLAIM  (state >= ST_INFALL).  The member has come inside ``track_factor`` * R_host. The row
+#       asserts membership and carries measured history: the frozen reference direction ``ref``, the
+#       running swept angle, the pericentre epoch and the infall epoch. This is the only thing in the
+#       table a merger can destroy, so it is the only thing merger reconciliation reasons about.
+#
+# Rows are UNIQUE on (i, j). Uniqueness is enforced here rather than by the callers, because merger
+# reconciliation re-keys rows onto keys that may already be occupied and the collision has to be
+# resolved deliberately (see ``graft``) instead of by whoever happens to append last.
+
 _PAIR_SPEC = dict(      # field: (dtype, extra shape, default)
     i=(np.int64, (), 0), j=(np.int64, (), 0),                 # member (lighter), host (heavier) track rows
     state=(np.int8, (), 0), peri=(np.int16, (), -1), infall=(np.int16, (), -1), reason=(np.int8, (), 0),
@@ -947,79 +1009,241 @@ _PAIR_SPEC = dict(      # field: (dtype, extra shape, default)
     last_eval=(np.int16, (), -2),       # last epoch both were alive and the pair was advanced (-2: never)
     far=(np.int16, (), 0),              # consecutive epochs beyond the search radius (for optional pruning)
     carry=(np.int16, (), -1), rk=(np.int16, (), -1),          # infall epoch carried over a restart; restart epoch
-    nsup=(np.int16, (), 0))             # pericentre flips suppressed by the settling window
+    nsup=(np.int16, (), 0),             # pericentre flips suppressed by the settling window
+    ngen=(np.int16, (), 0))             # diagnostic only, never read by any rule: how many mergers this
+                                        #   row's verdict has been carried through (0: measured on this pair)
 
 
 class _PairTable:
-    def __init__(self):
-        self.a = {n: np.zeros((0,) + sh, dt) for n, (dt, sh, _) in _PAIR_SPEC.items()}
+    """(member, host) rows, unique on (i, j), in the two tiers described above."""
+
+    def __init__(self, n_tracks):
+        self.n = int(n_tracks)
+        self.a = {nm: np.zeros((0,) + sh, dt) for nm, (dt, sh, _) in _PAIR_SPEC.items()}
 
     def __len__(self):
         return len(self.a['i'])
 
-    def keep(self, mask):
-        for n in self.a:
-            self.a[n] = self.a[n][mask]
+    def key(self, i=None, j=None):
+        """The (i, j) pair key as one int64 per row."""
+        if i is None:
+            i, j = self.a['i'], self.a['j']
+        return np.asarray(i, np.int64) * self.n + np.asarray(j, np.int64)
 
-    def append(self, **cols):
-        n = len(next(iter(cols.values())))
-        for name, (dt, sh, dflt) in _PAIR_SPEC.items():
-            v = np.asarray(cols[name], dt) if name in cols else np.full((n,) + sh, dflt, dt)
-            self.a[name] = np.concatenate([self.a[name], v])
+    def keep(self, mask):
+        for nm in self.a:
+            self.a[nm] = self.a[nm][mask]
+
+    def _blank(self, n):
+        return {nm: np.full((n,) + sh, dflt, dt) for nm, (dt, sh, dflt) in _PAIR_SPEC.items()}
+
+    def propose(self, i, j):
+        """Add WATCH rows for (i, j), silently skipping keys the table already holds.
+
+        An existing row -- of either tier -- always wins: it is the same pair, already being tracked,
+        and a blank watch row must never overwrite a measurement.
+        """
+        if not len(i):
+            return 0
+        nk = self.key(i, j)
+        o = np.argsort(nk, kind='stable')
+        nk, i, j = nk[o], np.asarray(i)[o], np.asarray(j)[o]
+        fresh = np.r_[True, nk[1:] != nk[:-1]]                       # within the proposal set
+        if len(self):
+            fresh &= ~self._present(nk)                              # against the table
+        if not fresh.any():
+            return 0
+        cols = self._blank(int(fresh.sum()))
+        cols['i'], cols['j'] = i[fresh], j[fresh]
+        for nm in self.a:
+            self.a[nm] = np.concatenate([self.a[nm], cols[nm]])
+        return int(fresh.sum())
+
+    def _present(self, nk):
+        """(len(nk),) bool: is each sorted key already in the table?"""
+        have = np.sort(self.key())
+        pos = np.searchsorted(have, nk)
+        pos = np.minimum(pos, len(have) - 1)
+        return have[pos] == nk
+
+    def graft(self, cols):
+        """Insert rebuilt / re-keyed CLAIM rows, resolving a key collision by the HIGHER state.
+
+        Merger reconciliation re-keys rows onto the surviving object, and the key it lands on is often
+        already occupied -- the tree proposes both orientations as two objects approach, so the pair
+        frequently exists already. Incumbency is the wrong tie-break: an incumbent WATCH row asserts
+        nothing, and preferring it silently discards a measured verdict (5448 verdicts per n800 file
+        were lost that way). Higher state wins; equal states keep the incumbent, which is already
+        advanced to this epoch.
+        """
+        n = len(cols['i'])
+        if not n:
+            return 0
+        nk = self.key(cols['i'], cols['j'])
+        # lexsort's LAST key is primary, so this orders by key ascending, highest state first within a
+        # key; taking the first row of each key run therefore keeps the best, and leaves nk sorted.
+        o = np.lexsort((-cols['state'].astype(np.int64), nk))
+        o = o[np.r_[True, nk[o][1:] != nk[o][:-1]]]
+        cols, nk = {c: v[o] for c, v in cols.items()}, nk[o]
+        add = np.ones(len(nk), bool)
+        if len(self):
+            have = self.key()
+            srt = np.argsort(have, kind='stable')
+            hs = have[srt]
+            pos = np.minimum(np.searchsorted(hs, nk), max(len(hs) - 1, 0))
+            hit = hs[pos] == nk
+            rows = srt[pos[hit]]
+            better = cols['state'][hit] > self.a['state'][rows]
+            tgt = rows[better]
+            for nm in self.a:                                         # overwrite the weaker incumbent
+                self.a[nm][tgt] = cols[nm][hit][better]
+            add = ~hit
+        if add.any():
+            for nm in self.a:
+                self.a[nm] = np.concatenate([self.a[nm], cols[nm][add]])
+        return int(add.sum())
+
+
+def final_mult(T):
+    """(N,) multiplicity at each track's LAST timeslice node, which is also its PEAK multiplicity.
+
+    A MAP's multiplicity is non-decreasing by construction. The only three operations that touch it are
+    Formation, Merger (primary + secondary) and Accretion of singlets; nothing ever removes shadow
+    particles, so a MAP categorically cannot be stripped (abacus ``src/FOF/tracers.cpp``,
+    ``doc/claude/reference_maplog.md`` sec. 3.1). Measured on AbacusAurora n800 col000 file 0: 0 of
+    16.6M consecutive within-track timeslice pairs decrease forward in time, and this value equals
+    ``nanmax(mult)`` exactly for all 79254 tracks. So do not scan the history for a maximum.
+    """
+    if T.last_k is None:        # read_trajectories: final-epoch survivors only, so the last node is at -1
+        return T.mult[:, -1]
+    return T.mult[np.arange(len(T.last_k)), T.last_k]
 
 
 def peak_rank(T):
-    """Rank by PEAK multiplicity over the track's life, descending (0 = heaviest); ties -> higher density,
-    then formation id. Time invariant, so 'j hosts i' never reverses along the history."""
-    peak = np.nanmax(np.where(np.isfinite(T.mult), T.mult, -1.0), axis=1)
+    """Rank by final (== peak, see ``final_mult``) multiplicity, descending (0 = heaviest); ties ->
+    higher density, then formation id. Time invariant, so 'j hosts i' never reverses along the history."""
+    peak = final_mult(T)
     order = np.lexsort((T.ids[:, 3], T.ids[:, 2], T.ids[:, 1], T.ids[:, 0], -T.density, -peak))
     rank = np.empty(len(order), np.int64)
     rank[order] = np.arange(len(order))
     return rank
 
 
-def _merge_surgery(tb, cons_of, minor, ncnt, rank, k, N):
-    """Re-key the pair table at the epoch k at which tracks are absorbed.
+def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
+    """Carry the pair table across the mergers completing at epoch k.
 
-    ``cons_of[c]`` = the surviving object M that constituent track c becomes part of (-1: not involved; M
-    itself is a constituent: the primary), ``minor[c]`` = c is a minor secondary (mass fraction < f_min),
-    ``ncnt[M]`` = number of non-minor constituents of M (>= 1).
+    ``S`` are the secondary track rows that vanish here and ``M[x]`` the survivor each one joins
+    (mergers are binary, so a secondary has exactly one survivor; a survivor may absorb several
+    secondaries between two consecutive epochs, through a chain of binary mergers each with its own
+    node). ``minor`` is an (N,) flag, true for a secondary that brought less than ``f_min`` of the
+    merged object -- measured on its own Merger node, not inferred from the surrounding timeslices.
 
-    For each new pair (Mi member, Mj host), from the old pairs (ci member, cj host) of constituents (only
-    pairs whose member ci is non-minor and whose orientation matches the new one count as evidence):
-      * every non-minor constituent of Mi orbits SOME constituent of Mj (member side: all; host side:
-        any, i.e. the satellites of every constituent join the merged halo)  ->  Mi orbits Mj; pericentre
-        epoch = latest over member constituents of the earliest over host constituents; lower-limit if
-        any pair used was;
-      * else if Mi has one non-minor constituent and Mj has one (a minor merger on either side): the
-        best old pair (highest state, then the primary pair) is inherited unchanged;
-      * else (a major merger that breaks the orbit) the pair restarts at k: far/infalling with a fresh
-        reference direction, the earliest old infall epoch carried over.
-    Pairs of minor member secondaries, pairs between constituents of the same object and pairs whose
-    orientation reverses are dropped.
+    THE GUIDING RULE IS THAT A MERGER MAY ONLY DISTURB WHAT IT ACTUALLY CHANGED:
+
+    * A survivor that absorbed only MINOR secondaries is not touched at all. Less than ``f_min`` of it
+      arrived, nothing about its dynamics is new, and a verdict measured against it last epoch is
+      still a verdict measured against it now. Its rows keep their state, pericentre, reference
+      direction and ``last_eval`` untouched, and its watch rows are not even churned. This is what
+      stops a trivial MAP from perturbing anything when it merges, which is essential once there is
+      no multiplicity cut and every massive object eats a steady stream of them. (The survivor's
+      radius does grow, through ``mult``; that is a real change and the geometry tests see it.)
+    * A survivor that absorbed a MAJOR secondary is re-examined, because such a merger changes what
+      the object dynamically is, and a pericentre measured against its old self is no longer evidence
+      about its new self.
+    * Rows whose MEMBER is a vanishing secondary are dropped. The track is gone and its membership
+      claim does not transfer: the survivor is by definition the heavier side, so its own
+      relationship with that host stands on its own row rather than being inherited from its meal.
+    * Rows whose HOST is a vanishing secondary are re-keyed onto the survivor. The member is still
+      there and what it was orbiting is now inside the survivor, so the claim stands. The orientation
+      cannot reverse here: the member was lighter than the secondary, which is lighter than the
+      survivor.
+    * Rows between two constituents of the same merged object are dropped -- the pair no longer
+      denotes two objects.
+
+    Of the rows a major merger does disturb, only CLAIM rows (state >= ST_INFALL) are reconciled.
+    Watch rows assert nothing and the tree re-proposes them in the same epoch, so they are simply
+    dropped; this is also what keeps a flipped row from ever landing on a blank incumbent.
+
+    Claim rows are grouped per (merged member, merged host) and resolved as:
+
+      * ``success``  every non-minor constituent of the member orbited some constituent of the host,
+        so the merged pair is orbiting.  It is dated by the MAIN BRANCH constituent's own pericentre
+        (falling back to the earliest constituent's), carrying that row's ``reason`` and lower-limit
+        flag with it -- see the dating note below.
+      * ``inherit``  not every constituent orbited, but ``merge_rule`` accepts the evidence anyway.
+        'orbit' (default) accepts only a minor merger on both sides of the pair -- one non-minor
+        constituent each -- and takes the best old row. 'member' accepts whenever every non-minor
+        constituent of the member was at least INFALLING toward some constituent of the host, and
+        takes the PRIMARY's own row, so the merged object inherits the primary's state. Note that
+        ST_INFALL is a pure distance test (inside ``track_factor`` * R_host, no velocity condition),
+        so 'member' accepts proximity where 'orbit' demands a measured pericentre.
+      * ``restart``  otherwise: a major merger broke the orbit, so the pair re-measures from k with a
+        fresh reference direction, carrying the earliest old infall epoch. The state machine promotes
+        it straight back to ST_INFALL in this same epoch if it is still inside ``track_factor`` *
+        R_host (via ``carry``/``rk``), so a restart does not report the member as central unless it
+        really is outside the tracking radius.
+
+    ORIENTATION FLIPS. If a merged member now outranks its host the row is flipped -- the old host
+    becomes the member -- keeping the verdict, with the separation direction negated and no re-test.
+    This is sound because the reversal is a change of IDENTITY, not of rank: ``rank`` comes from final
+    multiplicity (see ``peak_rank``) and is time invariant, so a flipped orientation can never flip
+    back. On n800 col000 file 0 the demoted host is itself already a member of something 94.7% of the
+    time and a sibling of the promoted object under a shared host 63.5%, so a flip almost always
+    reorders two satellites inside one hierarchy rather than promoting one above a true central.
     """
-    counts = dict(success=0, inherit=0, restart=0)
+    counts = dict(success=0, inherit=0, restart=0, flipped=0, dropped=0, inert=0)
+    N = tb.n
+    nonminor = ~minor[S]
+    major = np.unique(M[nonminor]) if nonminor.any() else np.empty(0, np.int64)
+    counts['inert'] = int(np.unique(M).size - major.size)
+    ncnt = np.ones(N, np.int64)                      # non-minor constituents per survivor (>= 1: itself)
+    np.add.at(ncnt, M[nonminor], 1)
     if not len(tb):
-        return counts
+        return counts, major, ncnt
+    cons_of = np.full(N, -1, np.int64)               # -1 == "this merger does not concern this track"
+    cons_of[S] = M
+    cons_of[major] = major                           # only a MAJOR survivor re-examines its own rows
     A = tb.a
     ci, cj = cons_of[A['i']], cons_of[A['j']]
     aff = (ci >= 0) | (cj >= 0)
     if not aff.any():
-        return counts
+        return counts, major, ncnt
     old = np.flatnonzero(aff)
     Mi = np.where(ci[old] >= 0, ci[old], A['i'][old])
     Mj = np.where(cj[old] >= 0, cj[old], A['j'][old])
-    ev = (Mi != Mj) & ~minor[A['i'][old]] & (rank[Mi] > rank[Mj])
-    ev_rows, Mi, Mj = old[ev], Mi[ev], Mj[ev]
+    claim = A['state'][old] >= ST_INFALL
+    alive_pair = (Mi != Mj) & ~minor[A['i'][old]]    # not internal, and the member did not vanish as a minor
+    flip = alive_pair & claim & (rank[Mi] <= rank[Mj])
+    regroup = alive_pair & claim & (rank[Mi] > rank[Mj])
+    counts['dropped'] = int((~alive_pair).sum() + (alive_pair & ~claim).sum())
+
+    # ---- flipped rows: swap the endpoints, keep the verdict ----------------------------------------
+    rv = {}
+    if flip.any():
+        fr = old[flip]
+        rv = {nm: A[nm][fr].copy() for nm in A}
+        rv['i'], rv['j'] = Mj[flip], Mi[flip]
+        rv['ref'] = -rv['ref']                       # the separation direction reverses with the roles
+        rv['last_eval'][:] = -2                      # the host radius is the merged object's now: re-seed
+        rv['far'][:], rv['carry'][:], rv['rk'][:] = 0, -1, -1
+        rv['ngen'] += 1
+
+    # ---- re-keyed / rebuilt rows -------------------------------------------------------------------
     new = {}
+    ev_rows = old[regroup]
     if ev_rows.size:
-        g_key = Mi.astype(np.int64) * N + Mj
+        g_key = Mi[regroup].astype(np.int64) * N + Mj[regroup]
         gk, g = np.unique(g_key, return_inverse=True)
         G = len(gk)
         gMi, gMj = gk // N, gk % N
         need, nh = ncnt[gMi], ncnt[gMj]
         st = A['state'][ev_rows].astype(np.int64)
         member = A['i'][ev_rows]
+        # a row's member is the merged object's MAIN BRANCH iff its own track is the survivor.  (Not
+        # ``cons_of[member] == member``: cons_of is -1 for a track this merger never touched, so that
+        # test silently fails whenever the member side was untouched and only the host changed.)
+        prim_mem = (member == gMi[g]).astype(np.int64)
+
         # orbiting evidence: per (group, member constituent) the earliest pericentre over host constituents
         o = np.flatnonzero(st >= ST_ORBIT)
         n_orb = np.zeros(G, np.int64)
@@ -1027,37 +1251,67 @@ def _merge_surgery(tb, cons_of, minor, ncnt, rank, k, N):
         greason = np.zeros(G, np.int64)
         glower = np.zeros(G, bool)
         if o.size:
-            s = np.lexsort((A['peri'][ev_rows][o], member[o], g[o]))
-            o = o[s]
-            first = np.r_[True, (g[o][1:] != g[o][:-1]) | (member[o][1:] != member[o][:-1])]
-            u = o[first]
+            o = o[np.lexsort((A['peri'][ev_rows][o], member[o], g[o]))]
+            u = o[np.r_[True, (g[o][1:] != g[o][:-1]) | (member[o][1:] != member[o][:-1])]]
             np.add.at(n_orb, g[u], 1)
-            np.maximum.at(gperi, g[u], A['peri'][ev_rows][u])
-            np.maximum.at(greason, g[u], A['reason'][ev_rows][u])
-            glower[g[u][st[u] == ST_ORBIT_LOWER]] = True
+            # DATING FOLLOWS THE MAIN BRANCH.  A MAP that merges onto the primary was bound to it, and
+            # the primary is orbiting the host, so the secondary was already inside the same potential:
+            # its own (possibly later) pericentre is not evidence that the merged object only arrived
+            # then.  Nor may it BACKDATE the primary -- a small non-minor constituent that had orbited
+            # the host for ages would otherwise hand its epoch to an object that is mostly primary and
+            # only just arrived.  ``reason`` and the lower-limit flag travel with the epoch they
+            # describe rather than being maxed/or-ed independently of it.  Fallback, if the primary has
+            # no orbiting row at all: the earliest constituent pericentre.
+            pu, gu = A['peri'][ev_rows][u].astype(np.int64), g[u]
+            ordr = np.lexsort((pu, -(member[u] == gMi[gu]).astype(np.int64), gu))
+            pick = ordr[np.r_[True, gu[ordr][1:] != gu[ordr][:-1]]]
+            gperi[gu[pick]] = pu[pick]
+            greason[gu[pick]] = A['reason'][ev_rows][u][pick]
+            glower[gu[pick]] = st[u][pick] == ST_ORBIT_LOWER
+        # membership evidence (merge_rule='member'): distinct member constituents that reached ST_INFALL
+        n_mem = np.zeros(G, np.int64)
+        mr_ = np.flatnonzero(st >= ST_INFALL)
+        if mr_.size:
+            s2 = mr_[np.lexsort((member[mr_], g[mr_]))]
+            np.add.at(n_mem, g[s2[np.r_[True, (g[s2][1:] != g[s2][:-1]) | (member[s2][1:] != member[s2][:-1])]]], 1)
         inf = A['infall'][ev_rows].astype(np.int64)
         ginfall = np.full(G, 10 ** 9, np.int64)
-        has_inf = (st >= ST_INFALL) & (inf >= 0)
+        has_inf = inf >= 0
         np.minimum.at(ginfall, g[has_inf], inf[has_inf])
         ginfall = np.where(ginfall == 10 ** 9, -1, ginfall)
         gbest = np.full(G, -1, np.int64)
         np.maximum.at(gbest, g, st)
+        gng = np.zeros(G, np.int64)
+        np.maximum.at(gng, g, A['ngen'][ev_rows].astype(np.int64))
+
         success = n_orb == need
-        inherit = ~success & (need == 1) & (nh == 1) & (gbest >= ST_INFALL)
-        restart = ~success & ~inherit & (ginfall >= 0)
-        # inherit: best old row per group (highest state; primary-primary row on ties; earliest peri)
-        prim = (cons_of[A['i'][ev_rows]] == A['i'][ev_rows]) & (cons_of[A['j'][ev_rows]] == A['j'][ev_rows])
-        sel = np.lexsort((A['peri'][ev_rows], -prim.astype(np.int64), -st, g))
-        firstg = sel[np.r_[True, g[sel][1:] != g[sel][:-1]]]
-        src = ev_rows[firstg]                      # src[g] = chosen old row of group g
-        for n in A:
-            new[n] = np.zeros((G,) + _PAIR_SPEC[n][1], _PAIR_SPEC[n][0])
-            new[n][:] = _PAIR_SPEC[n][2]
-        keep_g = success | inherit | restart
-        counts = dict(success=int(success.sum()), inherit=int(inherit.sum()), restart=int(restart.sum()))
-        for n in A:
-            if n not in ('i', 'j'):
-                new[n][inherit] = A[n][src[inherit]]
+        if merge_rule == 'member':
+            inherit = ~success & (n_mem == need) & (gbest >= ST_INFALL)
+        else:
+            inherit = ~success & (need == 1) & (nh == 1) & (gbest >= ST_INFALL)
+        restart = ~success & ~inherit
+        counts.update(success=int(success.sum()), inherit=int(inherit.sum()), restart=int(restart.sum()))
+
+        # The old row each inheriting group copies from.  ``intact`` -- the row already points at both
+        # merged endpoints, so it needed no re-keying -- outranks any row that has to be carried over
+        # from a vanished endpoint: its reference direction, infall epoch and velocity memory were all
+        # measured in the geometry that now applies.  This matters because a group routinely holds BOTH
+        # (member, eaten host) and (member, survivor): the eaten host sits within the merger radius of
+        # the survivor, which is the larger object, so a member inside the eaten host's tracking radius
+        # is almost always inside the survivor's too and already has its own row there.  Without this
+        # key every tiebreak degenerates (an inherit group is all-ST_INFALL by construction, so peri is
+        # -1 on every row) and the pick falls to pair-table storage order.
+        intact = ((member == gMi[g]) & (A['j'][ev_rows] == gMj[g])).astype(np.int64)
+        if merge_rule == 'member':      # 'member' deliberately ranks the primary above the evidence
+            sel = np.lexsort((A['peri'][ev_rows], -st, -intact, -prim_mem, g))
+        else:
+            sel = np.lexsort((A['peri'][ev_rows], -intact, -st, g))
+        src = ev_rows[sel[np.r_[True, g[sel][1:] != g[sel][:-1]]]]
+
+        new = {nm: np.full((G,) + _PAIR_SPEC[nm][1], _PAIR_SPEC[nm][2], _PAIR_SPEC[nm][0]) for nm in A}
+        for nm in A:
+            if nm not in ('i', 'j'):
+                new[nm][inherit] = A[nm][src[inherit]]
         new['i'], new['j'] = gMi, gMj
         new['state'][success] = np.where(glower[success], ST_ORBIT_LOWER, ST_ORBIT)
         new['peri'][success] = gperi[success]
@@ -1066,16 +1320,24 @@ def _merge_surgery(tb, cons_of, minor, ncnt, rank, k, N):
         new['last_eval'][success] = -2
         new['state'][restart], new['carry'][restart] = ST_FAR, ginfall[restart]
         new['rk'][restart], new['last_eval'][restart] = k, -2
-        new = {n: v[keep_g] for n, v in new.items()}
+        new['ngen'][success | inherit] = gng[success | inherit] + 1
+        new['ngen'][restart] = 0
+
     tb.keep(~aff)
-    if new and len(new['i']):
-        tb.append(**new)
-    return counts
+    if new:
+        tb.graft(new)
+    if rv:
+        counts['flipped'] = tb.graft(rv)
+    return counts, major, ncnt
 
 
-def _propose_pairs(tb, T, k, alive_idx, rank, radius_fn, search_factor, box, workers, chunk=200_000):
-    """Add the (member, host) pairs found by a periodic cKDTree of the tracks alive at epoch k."""
-    N = len(rank)
+def _propose_watch(tb, T, k, alive_idx, rank, radius_fn, search_factor, box, workers, chunk=200_000):
+    """Add WATCH rows for every (member, host) pair within ``search_factor`` * R_host at epoch k.
+
+    Orientation is fixed by ``rank`` (final multiplicity), so the heavier end is always the host and a
+    pair's key never changes as the two evolve. Keys the table already holds are skipped by
+    ``_PairTable.propose``, so an existing measurement is never overwritten by a blank row.
+    """
     p = np.mod(T.pos[alive_idx, k].astype(np.float64), box)
     p[p >= box] = 0.0
     tree = cKDTree(p, boxsize=box)
@@ -1093,12 +1355,7 @@ def _propose_pairs(tb, T, k, alive_idx, rank, radius_fn, search_factor, box, wor
         members.append(alive_idx[I[m]])
     if not hosts:
         return 0
-    h, m = np.concatenate(hosts), np.concatenate(members)
-    if len(tb):
-        fresh = ~np.isin(m * N + h, tb.a['i'] * N + tb.a['j'])
-        h, m = h[fresh], m[fresh]
-    tb.append(i=m, j=h)
-    return len(m)
+    return tb.propose(np.concatenate(members), np.concatenate(hosts))
 
 
 @dataclass
@@ -1110,7 +1367,7 @@ class EpochScan:
     infall_epoch: np.ndarray # (N,K) int16: epoch index the pair with ``host`` started infalling (-1: none)
     peri_epoch: np.ndarray   # (N,K) int16: pericentre epoch w.r.t. ``host`` (status 2; a bound if lower_reason>0)
     lower_reason: np.ndarray # (N,K) int8: 0 or LOWER_* for the pair with ``host``
-    recent_merger: np.ndarray# (N,K) bool: the track absorbed something fewer than n_settle epochs ago
+    recent_merger: np.ndarray# (N,K) bool: the track absorbed a MAJOR secondary fewer than n_recent epochs ago
     r_over_R: np.ndarray     # (N,K) float16: separation / R_host to ``host`` (NaN for centrals); large for an
                              #   orbiting track = flung out since its pericentre (backsplash candidate)
     ever_satellite: np.ndarray  # (N,K) bool: has ever had status 'orbiting' (persists through resets; see ever_rule)
@@ -1118,37 +1375,147 @@ class EpochScan:
     ever_host: np.ndarray    # (N,) int32: its host then (-1: never)
     rank: np.ndarray         # (N,) peak-multiplicity rank (0 = heaviest)
     params: dict
-    diag: dict               # per-epoch arrays: n_pairs, n_new, n_suppressed_flips, n_restart, n_inherit, n_orbit_merge
+    diag: dict               # per-epoch arrays; see scan_epochs
+    host_ngen: np.ndarray = None   # (N,K) int16: DIAGNOSTIC ONLY, read by no rule: how many mergers the
+                             #   chosen host pair's verdict was carried through (0 = measured on this pair)
+    merged_mass: np.ndarray = None # (N,) float32: multiplicity gained through mergers (Trajectories.merged_mass)
+
+
+def _advance_pairs(A, e, T, k, box, z, hubble_a, radius_fn, host_velocity, track_factor, leave_factor,
+                   search_factor, phi_first, phi_lower, n_settle, last_merge, diag):
+    """Advance every pair with both ends alive at epoch k through the first-pericentre state machine.
+
+    This is the dynamical core and is deliberately unchanged by the merger redesign: it is a causal,
+    per-pair test that owes nothing to the merger tree. Returns the per-row arrays the classifier
+    needs. Diemer (2022) sec. 2.4: a pair starts being tracked when the member comes inside
+    ``track_factor`` * R_host, which freezes a reference direction; it is called orbiting at the first
+    outward sign change of the radial velocity provided the swept angle since that reference is wide
+    enough (``phi_first``), with lower-limit fallbacks for a pair that sweeps past ``phi_lower``
+    without a clean flip, for one that has flipped three times inside R_host, and for one born inside
+    its host. NOTE that ST_INFALL is a PURE DISTANCE TEST -- inside ``track_factor`` * R_host, with no
+    velocity condition -- so 'infalling' means 'proximate', not 'approaching'; only ``leave_factor``
+    later distinguishes a genuine infaller from a fly-by, and only causally.
+    """
+    i, j = A['i'][e], A['j'][e]
+    d = (T.pos[i, k] - T.pos[j, k]).astype(np.float64)
+    d -= box * np.round(d / box)
+    r = np.maximum(np.linalg.norm(d, axis=1), 1e-12)
+    rhat = d / r[:, None]
+    Rh = radius_fn(T.mult[j, k].astype(np.float64), z[k])
+    vj = T.vel[j, k].astype(np.float64)
+    if host_velocity == 'corrected':
+        vj = vj + np.nan_to_num(T.rel_vel[j, k].astype(np.float64))
+    vr = ((T.vel[i, k] - vj) * rhat).sum(1) + hubble_a[k] * r
+    st, peri = A['state'][e].copy(), A['peri'][e].copy()
+    infall, reason = A['infall'][e].copy(), A['reason'][e].copy()
+    pending, nflip, ref = A['pending'][e].copy(), A['nflip'][e].copy(), A['ref'][e].copy()
+    vr_prev, phi_prev, last_eval = A['vr_prev'][e], A['phi_prev'][e], A['last_eval'][e]
+    nsup, far = A['nsup'][e].copy(), A['far'][e].copy()
+    carry, rk = A['carry'][e].copy(), A['rk'][e]
+    # born inside the host at the pair's first common epoch: orbiting, as a lower limit
+    kc = np.maximum(T.first_k[i], T.first_k[j])
+    born = (last_eval == -2) & (st == ST_FAR) & (k == kc) & (r < Rh) & (rk < 0)
+    st[born], reason[born], peri[born], infall[born] = ST_ORBIT_LOWER, LOWER_BORN_INSIDE, k, k
+    # the pericentre test, on pairs advanced in the immediately preceding epoch
+    sup = (k - last_merge[i] < n_settle) | (k - last_merge[j] < n_settle)
+    live = (st == ST_INFALL) & (last_eval == k - 1)
+    phi = (rhat * ref).sum(1)
+    flip = live & (vr_prev < 0) & (vr >= 0)
+    diag['n_suppressed_flips'][k] = int((flip & sup).sum())
+    nsup += (flip & sup)
+    live &= ~sup
+    flip &= live
+    angle_ok = (phi < phi_first) | (phi_prev < phi_first)
+    fire = (flip & angle_ok) | (live & pending & (vr > 0) & (phi < phi_first))
+    nflip += (flip & (r < Rh)).astype(np.int8)
+    swept = live & ~fire & (phi < phi_lower)
+    three = live & ~fire & ~swept & (nflip >= 3)
+    pending_new = live & ~fire & ~swept & ~three & ((flip & ~angle_ok) | (pending & (vr > 0)))
+    pending = np.where(live, pending_new, pending)
+    hit = fire | swept | three
+    st[hit] = np.where(fire[hit], ST_ORBIT, ST_ORBIT_LOWER)
+    peri[hit] = k
+    reason[swept], reason[three] = LOWER_SWEPT, LOWER_SWITCHES
+    # a receding infaller already outside leave_factor * R_host has left: a fly-by, not a member
+    if leave_factor is not None:
+        gone = (st == ST_INFALL) & ~hit & ~pending & (r >= leave_factor * Rh) & (vr > 0)
+        st[gone], infall[gone], carry[gone], nflip[gone] = ST_FAR, -1, -1, 0
+        ref[gone] = 0
+    # start tracking: a watch row whose member has come inside track_factor * R_host
+    start = (st == ST_FAR) & (r < track_factor * Rh)
+    st[start] = ST_INFALL
+    infall[start] = np.where((rk[start] == k) & (carry[start] >= 0), carry[start], k)
+    carry[start] = -1
+    ref[start], pending[start], nflip[start] = rhat[start], False, 0
+    phi = np.where(start, 1.0, phi)
+    far = np.where((st < ST_ORBIT) & (r >= search_factor * Rh), far + 1, 0).astype(np.int16)
+    for name, v in dict(state=st, peri=peri, infall=infall, reason=reason, pending=pending, nflip=nflip,
+                        ref=ref, vr_prev=vr, phi_prev=phi, last_eval=np.full(e.size, k), nsup=nsup,
+                        far=far, carry=carry).items():
+        A[name][e] = v
+    return i, j, st, peri, infall, reason, r, Rh
 
 
 def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_factor=2.0,
                 phi_first=math.cos(math.radians(45)), phi_lower=-0.8, host_velocity='raw',
-                f_min=0.2, n_settle=3, leave_factor=3.0, prune_after=None, ever_rule='or', workers=8, verbose=False):
+                f_min=0.2, n_settle=0, n_recent=3, leave_factor=3.0, prune_after=None, ever_rule='or',
+                merge_rule='orbit', workers=8, verbose=False):
     """Causal central / infalling / orbiting / absorbed status of EVERY track at EVERY epoch.
 
-    T must come from ``read_forest``. Per epoch: periodic cKDTree of the alive tracks proposes new
-    (member, host) pairs within ``search_factor`` * R_host; every pair in the table is advanced with the
-    ``first_pericentre`` logic (tracking starts within ``track_factor`` * R_host; orbit = v_r flip with
-    phi < 45 deg, or the lower-limit cases). Choices that are not in ``find_orbit_groups``:
+    ``T`` must come from ``read_forest``. Each epoch runs four stages:
 
-    f_min: a secondary with fewer than this fraction of the merged object's (pre-merge) multiplicity is
-        'minor'; see ``_merge_surgery`` for the rule.
-    n_settle: pericentre / lower-limit detection is skipped for a pair for this many epochs from the
-        epoch at which either object absorbed something (merged centre of mass + unsettled velocity).
-        KNOWN BIAS: a pericentre inside this window is missed (counted in diag['n_suppressed_flips']).
-    leave_factor: an infalling pair reverts to 'far' once r >= leave_factor * R_host while receding with
-        no pericentre pending (a fly-by cannot be told from an infaller except causally); None disables.
+      1. RECONCILE the pair table across the mergers completing at this epoch (``_reconcile_mergers``).
+         A merger disturbs only what it changed: a survivor that absorbed nothing but minor secondaries
+         is left completely alone, so trivial MAPs merging in perturb nothing.
+      2. PROPOSE watch rows for pairs now within ``search_factor`` * R_host (``_propose_watch``).
+      3. ADVANCE every pair with both ends alive through the pericentre state machine
+         (``_advance_pairs``).
+      4. CLASSIFY each track from its own rows: orbiting beats infalling, and among equals the
+         heaviest host wins.
+
+    Parameters beyond the geometry (``mass_factor``/``so_delta`` enter only through their ratio):
+
+    f_min: a secondary bringing less than this fraction of the merged object's multiplicity is MINOR.
+        This is the single most consequential switch in the merger layer: a minor merger is inert --
+        it touches neither the pair table nor the settling window -- while a major one re-examines
+        every claim the survivor is party to.
+    n_settle: pericentre detection is skipped for this many epochs after either end absorbed a MAJOR
+        secondary (the merged centre of mass and velocity are not yet settled). Minor mergers do not
+        arm it, which matters with no multiplicity cut: a massive object eats something almost every
+        epoch, and arming on every merger would suppress its pericentre detection permanently.
+        KNOWN BIAS: a pericentre inside the window is missed (diag['n_suppressed_flips']).
+        DEFAULT 0 (disabled). The window predates the rest of the merger layer and is now largely
+        redundant with it: a minor merger is inert and keeps its reference direction, while a major
+        one already re-seeds the group with last_eval = -2, which is itself a one-epoch guard, and a
+        flip still has to clear the swept-angle test to fire. At n800 no-cut scale the window was
+        suppressing 535,783 flips to buy that redundancy. Kept as a knob for HBT to tune.
+    n_recent: the window for the ``recent_merger`` OUTPUT only -- it has no effect on detection. It is
+        deliberately independent of ``n_settle`` so that disabling the settling window does not also
+        silently empty a diagnostic array.
+    leave_factor: an infalling pair reverts to a watch row once r >= leave_factor * R_host while
+        receding with no pericentre pending (a fly-by is only distinguishable causally); None disables.
     prune_after: drop never-orbiting pairs after this many consecutive epochs beyond ``search_factor``
-        * R_host (None: keep every pair).
+        * R_host (None: keep every pair). Not needed at n800 scale even with no cut -- the table holds
+        ~26 rows per track whether or not the cut is applied -- so it defaults off.
+    merge_rule: what it takes for a merged pair to keep its membership, 'orbit' or 'member'; see
+        ``_reconcile_mergers``.
     ever_rule: 'or' (default): at a merger the merged object is flagged ever_satellite if ANY non-minor
-        constituent was (with the earliest such epoch/host); 'primary': only the primary's own flag counts.
-        The orbit state itself can still reset at a merger (see ``_merge_surgery``); the ever flag cannot.
-        ``diag['n_ever_gained_or']`` counts the merged objects whose flag the OR rule alone would set.
+        constituent was (with the earliest such epoch/host); 'primary': only the primary's own flag
+        counts. The orbit state can reset at a merger; the ever flag never does.
+
+    ``diag`` holds per-epoch counts: n_pairs, n_new, n_suppressed_flips, n_merged, n_inert (survivors
+    left untouched because every secondary was minor), n_orbit_merge/n_inherit/n_restart (how
+    reconciled groups resolved), n_flipped (orientations reversed), n_dropped, n_ever_gained_or.
     """
     if ever_rule not in ('or', 'primary'):
         raise ValueError("ever_rule must be 'or' or 'primary'")
+    if merge_rule not in ('orbit', 'member'):
+        raise ValueError("merge_rule must be 'orbit' or 'member'")
     if T.parent_track is None:
         raise ValueError("scan_epochs needs read_forest Trajectories")
+    if T.merge_mult is None or T.merge_total is None:
+        raise ValueError("scan_epochs needs the Merger-node multiplicities; re-read with read_forest "
+                         "(forest_from_nodes now takes mult_sec=)")
     if host_velocity == 'corrected' and T.rel_vel is None:
         raise ValueError("host_velocity='corrected' needs read_forest(..., with_rel_vel=True)")
     box = float(T.header['BoxSize'])
@@ -1166,19 +1533,19 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
     lower_o = np.zeros((N, K), np.int8)
     recent_o = np.zeros((N, K), bool)
     xr_o = np.full((N, K), np.nan, np.float16)
+    ngen_o = np.zeros((N, K), np.int16)
     ever_o = np.zeros((N, K), bool)
     ever_now = np.zeros(N, bool)
     ever_ep = np.full(N, -1, np.int16)
     ever_host = np.full(N, -1, np.int32)
     last_merge = np.full(N, -10 ** 6, np.int64)
     diag = {n: np.zeros(K, np.int64) for n in
-            ('n_pairs', 'n_new', 'n_suppressed_flips', 'n_restart', 'n_inherit', 'n_orbit_merge', 'n_merged',
-             'n_ever_gained_or')}
-    tb = _PairTable()
+            ('n_pairs', 'n_new', 'n_suppressed_flips', 'n_restart', 'n_inherit', 'n_orbit_merge',
+             'n_merged', 'n_inert', 'n_dropped', 'n_flipped', 'n_ever_gained_or')}
+    tb = _PairTable(N)
     absorbed = (T.parent_track >= 0) & (T.merge_k < K)
-    cons_of = np.full(N, -1, np.int64)
     for k in range(K):
-        # ---- 1. mergers that complete at this epoch -------------------------------------------------
+        # ---- 1. mergers completing at this epoch ----------------------------------------------------
         S = np.flatnonzero(absorbed & (T.merge_k == k))
         if S.size:
             surv = survivor_at(T, k)
@@ -1186,24 +1553,20 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
             ok = alive_all[M, k] & (M != S)
             S, M = S[ok], M[ok]
         if S.size:
-            Mu = np.unique(M)
-            lastm = T.mult[S, T.last_k[S]].astype(np.float64)
-            kprev = max(k - 1, 0)
-            pm = T.mult[Mu, kprev].astype(np.float64)
-            pm = np.where(np.isfinite(pm), pm, T.mult[Mu, k])
-            total = pm.copy()
-            np.add.at(total, np.searchsorted(Mu, M), lastm)
-            frac = lastm / total[np.searchsorted(Mu, M)]
+            # f_min's test, taken straight off each secondary's own Merger node rather than inferred
+            # from the surrounding timeslices: merge_mult is the secondary's own multiplicity and
+            # merge_total the merged object's, both exact at the merger instant (abacus
+            # tracers.cpp:519, multiplicity = MAP1->m() + MAP2->m(), so the denominator is
+            # unambiguously the new MAP's multiplicity and f_min = 0.2 means m_sec / m_pri < 0.25).
             minor = np.zeros(N, bool)
-            minor[S] = frac < f_min
-            ncnt = np.ones(N, np.int64)
-            np.add.at(ncnt, M[~minor[S]], 1)
-            cons_of[S], cons_of[Mu] = M, Mu
-            c = _merge_surgery(tb, cons_of, minor, ncnt, rank, k, N)
-            diag['n_orbit_merge'][k], diag['n_inherit'][k], diag['n_restart'][k] = c['success'], c['inherit'], c['restart']
-            cons_of[S], cons_of[Mu] = -1, -1
-            last_merge[Mu] = k
-            diag['n_merged'][k] = len(Mu)
+            minor[S] = (T.merge_mult[S] / T.merge_total[S]).astype(np.float64) < f_min
+            c, major, _ = _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule)
+            for nm, key in (('success', 'n_orbit_merge'), ('inherit', 'n_inherit'), ('restart', 'n_restart'),
+                            ('flipped', 'n_flipped'), ('dropped', 'n_dropped'), ('inert', 'n_inert')):
+                diag[key][k] = c[nm]
+            diag['n_merged'][k] = int(np.unique(M).size)
+            # the settling window is armed by MAJOR mergers only (see n_settle above)
+            last_merge[major] = k
             # persistent satellite flag: earliest epoch/host over the non-minor constituents
             src = S[~minor[S]]
             gain = src[ever_now[src]]
@@ -1220,101 +1583,43 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
                     ever_now[tgt[better]] = True
         if len(tb):                                    # drop pairs with a dead end (absorbed / ended)
             tb.keep((T.last_k[tb.a['i']] >= k) & (T.last_k[tb.a['j']] >= k))
-        # ---- 2. new candidate pairs from this epoch's tree ------------------------------------------
+        # ---- 2. new watch rows from this epoch's tree ------------------------------------------------
         alive_idx = np.flatnonzero(alive_all[:, k])
         if alive_idx.size > 1:
-            diag['n_new'][k] = _propose_pairs(tb, T, k, alive_idx, rank, radius_fn, search_factor, box, workers)
-        # ---- 3. advance every pair with both ends alive ---------------------------------------------
+            diag['n_new'][k] = _propose_watch(tb, T, k, alive_idx, rank, radius_fn, search_factor,
+                                              box, workers)
+        # ---- 3. advance every pair with both ends alive -----------------------------------------------
         A = tb.a
         e = np.flatnonzero(alive_all[A['i'], k] & alive_all[A['j'], k]) if len(tb) else np.empty(0, np.int64)
+        status[alive_idx, k] = STATUS_CENTRAL
+        host_o[alive_idx, k] = alive_idx
         if e.size:
-            i, j = A['i'][e], A['j'][e]
-            d = (T.pos[i, k] - T.pos[j, k]).astype(np.float64)
-            d -= box * np.round(d / box)
-            r = np.maximum(np.linalg.norm(d, axis=1), 1e-12)
-            rhat = d / r[:, None]
-            Rh = radius_fn(T.mult[j, k].astype(np.float64), z[k])
-            vj = T.vel[j, k].astype(np.float64)
-            if host_velocity == 'corrected':
-                vj = vj + np.nan_to_num(T.rel_vel[j, k].astype(np.float64))
-            vr = ((T.vel[i, k] - vj) * rhat).sum(1) + hubble_a[k] * r
-            st, peri, infall, reason = A['state'][e].copy(), A['peri'][e].copy(), A['infall'][e].copy(), A['reason'][e].copy()
-            pending, nflip, ref = A['pending'][e].copy(), A['nflip'][e].copy(), A['ref'][e].copy()
-            vr_prev, phi_prev, last_eval = A['vr_prev'][e], A['phi_prev'][e], A['last_eval'][e]
-            nsup, far = A['nsup'][e].copy(), A['far'][e].copy()
-            carry, rk = A['carry'][e].copy(), A['rk'][e]
-            # born inside the host at the pair's first common epoch: orbiting lower limit
-            kc = np.maximum(T.first_k[i], T.first_k[j])
-            born = (last_eval == -2) & (st == ST_FAR) & (k == kc) & (r < Rh) & (rk < 0)
-            st[born], reason[born], peri[born], infall[born] = ST_ORBIT_LOWER, LOWER_BORN_INSIDE, k, k
-            # infalling pairs: the pericentre test
-            sup = (k - last_merge[i] < n_settle) | (k - last_merge[j] < n_settle)
-            live = (st == ST_INFALL) & (last_eval == k - 1)
-            phi = (rhat * ref).sum(1)
-            flip = live & (vr_prev < 0) & (vr >= 0)
-            diag['n_suppressed_flips'][k] = int((flip & sup).sum())
-            nsup += (flip & sup)
-            live &= ~sup
-            flip &= live
-            angle_ok = (phi < phi_first) | (phi_prev < phi_first)
-            fire = (flip & angle_ok) | (live & pending & (vr > 0) & (phi < phi_first))
-            nflip += (flip & (r < Rh)).astype(np.int8)
-            swept = live & ~fire & (phi < phi_lower)
-            three = live & ~fire & ~swept & (nflip >= 3)
-            pending_new = live & ~fire & ~swept & ~three & ((flip & ~angle_ok) | (pending & (vr > 0)))
-            pending = np.where(live, pending_new, pending)
-            hit = fire | swept | three
-            st[hit] = np.where(fire[hit], ST_ORBIT, ST_ORBIT_LOWER)
-            peri[hit] = k
-            reason[swept] = LOWER_SWEPT
-            reason[three] = LOWER_SWITCHES
-            # a receding infaller that is already far has left (fly-by)
-            if leave_factor is not None:
-                gone = (st == ST_INFALL) & ~hit & ~pending & (r >= leave_factor * Rh) & (vr > 0)
-                st[gone], infall[gone], carry[gone], nflip[gone] = ST_FAR, -1, -1, 0
-                ref[gone] = 0
-            # start tracking: far pairs within track_factor * R_host (reference direction = now)
-            start = (st == ST_FAR) & (r < track_factor * Rh)
-            st[start] = ST_INFALL
-            infall[start] = np.where((rk[start] == k) & (carry[start] >= 0), carry[start], k)
-            carry[start] = -1
-            ref[start], pending[start], nflip[start] = rhat[start], False, 0
-            phi = np.where(start, 1.0, phi)
-            # optional pruning counter
-            far = np.where((st < ST_ORBIT) & (r >= search_factor * Rh), far + 1, 0).astype(np.int16)
-            for name, v in dict(state=st, peri=peri, infall=infall, reason=reason, pending=pending, nflip=nflip,
-                                ref=ref, vr_prev=vr, phi_prev=phi, last_eval=np.full(e.size, k), nsup=nsup,
-                                far=far, carry=carry).items():
-                A[name][e] = v
-            # ---- 4. per-track status at this epoch ----------------------------------------------------
-            status[alive_idx, k] = STATUS_CENTRAL
-            host_o[alive_idx, k] = alive_idx
+            i, j, st, peri, infall, reason, r, Rh = _advance_pairs(
+                A, e, T, k, box, z, hubble_a, radius_fn, host_velocity, track_factor, leave_factor,
+                search_factor, phi_first, phi_lower, n_settle, last_merge, diag)
+            # ---- 4. per-track status: orbiting beats infalling, then the heaviest host ----------------
             cls_rows = np.flatnonzero(st >= ST_INFALL)
             if cls_rows.size:
                 ci_ = i[cls_rows]
                 cls = np.where(st[cls_rows] >= ST_ORBIT, 2, 1)
-                s = np.lexsort((rank[j[cls_rows]], -cls, ci_))
-                s = s[np.r_[True, ci_[s][1:] != ci_[s][:-1]]]
-                pick, mem = cls_rows[s], ci_[s]
-                status[mem, k] = np.where(cls[s] == 2, STATUS_ORBITING, STATUS_INFALLING)
+                sx = np.lexsort((rank[j[cls_rows]], -cls, ci_))
+                sx = sx[np.r_[True, ci_[sx][1:] != ci_[sx][:-1]]]
+                pick, mem = cls_rows[sx], ci_[sx]
+                status[mem, k] = np.where(cls[sx] == 2, STATUS_ORBITING, STATUS_INFALLING)
                 host_o[mem, k] = j[pick]
                 infall_o[mem, k] = infall[pick]
-                peri_o[mem, k] = np.where(cls[s] == 2, peri[pick], -1)
+                peri_o[mem, k] = np.where(cls[sx] == 2, peri[pick], -1)
                 lower_o[mem, k] = np.where(st[pick] == ST_ORBIT_LOWER, reason[pick], 0)
                 xr_o[mem, k] = (r[pick] / Rh[pick]).astype(np.float16)
-                newsat = mem[(cls[s] == 2) & ~ever_now[mem]]
+                ngen_o[mem, k] = A['ngen'][e][pick]
+                newsat = mem[(cls[sx] == 2) & ~ever_now[mem]]
                 if newsat.size:
                     sel_ = np.isin(mem, newsat)
                     ever_now[mem[sel_]] = True
                     ever_ep[mem[sel_]], ever_host[mem[sel_]] = k, j[pick][sel_]
             if prune_after is not None:
-                A2 = tb.a
-                tb.keep(~((A2['state'] < ST_ORBIT) & (A2['far'] >= prune_after)))
-        else:
-            status[alive_idx, k] = STATUS_CENTRAL
-            host_o[alive_idx, k] = alive_idx
-        recent_o[:, k] = alive_all[:, k] & (k - last_merge < n_settle)
-        # absorbed tracks belong to the object that absorbed them
+                tb.keep(~((tb.a['state'] < ST_ORBIT) & (tb.a['far'] >= prune_after)))
+        recent_o[:, k] = alive_all[:, k] & (k - last_merge < n_recent)
         gone_ = np.flatnonzero(absorbed & (T.merge_k <= k) & ~alive_all[:, k])
         if gone_.size:
             status[gone_, k] = STATUS_ABSORBED
@@ -1323,14 +1628,16 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
         diag['n_pairs'][k] = len(tb)
         if verbose:
             print(f"epoch {k}/{K}: alive {alive_idx.size}, pairs {len(tb)}, new {diag['n_new'][k]}, "
-                  f"merged {diag['n_merged'][k]}", flush=True)
+                  f"merged {diag['n_merged'][k]} (inert {diag['n_inert'][k]})", flush=True)
     return EpochScan(status=status, host=host_o, infall_epoch=infall_o, peri_epoch=peri_o,
-                     lower_reason=lower_o, recent_merger=recent_o, r_over_R=xr_o, ever_satellite=ever_o,
-                     ever_epoch=ever_ep, ever_host=ever_host, rank=rank, diag=diag,
+                     lower_reason=lower_o, recent_merger=recent_o, r_over_R=xr_o, host_ngen=ngen_o,
+                     ever_satellite=ever_o, ever_epoch=ever_ep, ever_host=ever_host,
+                     merged_mass=T.merged_mass, rank=rank, diag=diag,
                      params=dict(mass_factor=mass_factor, search_factor=search_factor, so_delta=so_delta,
                                  track_factor=track_factor, phi_first=phi_first, phi_lower=phi_lower,
-                                 host_velocity=host_velocity, f_min=f_min, n_settle=n_settle,
-                                 leave_factor=leave_factor, prune_after=prune_after, ever_rule=ever_rule))
+                                 host_velocity=host_velocity, f_min=f_min, n_settle=n_settle, n_recent=n_recent,
+                                 leave_factor=leave_factor, prune_after=prune_after, ever_rule=ever_rule,
+                                 merge_rule=merge_rule))
 
 
 def top_host(sc, k):
@@ -1519,4 +1826,6 @@ def load_scan(path):
     return EpochScan(status=z['status'], host=z['host'], infall_epoch=z['infall_epoch'], peri_epoch=z['peri_epoch'],
                      lower_reason=z['lower_reason'], recent_merger=z['recent_merger'], r_over_R=z['r_over_R'],
                      ever_satellite=z['ever_satellite'], ever_epoch=z['ever_epoch'], ever_host=z['ever_host'],
-                     rank=z['rank'], params=params, diag=diag)
+                     rank=z['rank'], params=params, diag=diag,
+                     host_ngen=z['host_ngen'] if 'host_ngen' in z else None,
+                     merged_mass=z['merged_mass'] if 'merged_mass' in z else None)

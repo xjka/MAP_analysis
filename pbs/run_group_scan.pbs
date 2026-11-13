@@ -2,33 +2,54 @@
 
 # Time-resolved central/infalling/orbiting classification of every MAP (utilities/run_group_scan.py).
 #
-#   qsub run_group_scan.pbs
+#   qsub run_group_scan.pbs                                          # one run, fiducial parameters
 #   qsub -v MINMULT=50,EXTRA="--labels --save-scan" run_group_scan.pbs
+#   qsub -v SWEEP=pbs/sweeps/group_batch1.json run_group_scan.pbs    # one forest read, N scans
 #
-# Variables (qsub -v): SIMDIR  OUT (default /flare/Abacus/ajohnson/group_scan/<sim name>)  MINMULT  EXTRA
+# Variables (qsub -v): SIMDIR  OUT  MINMULT  SWEEP  EXTRA
+#   SWEEP   sweep file (relative to $HOME/MAP_analysis); each point lands in OUT/<point name>/.
+#           Default OUT becomes group_scan/<sim name>_<sweep basename>/ so a sweep never overwrites
+#           the single-run outputs. --save-scan/--labels are refused in sweep mode (scan.npz is
+#           ~1.1 GB per point on n800); re-run the chosen point without SWEEP to get them.
 # Memory: ~(tracks) x (epochs) x ~15 B for the scan outputs plus the forest arrays (~40 B per track-epoch);
-# a node has plenty for the n1200 test sim (12 maplog files, 4.8 GB).
+# a node has plenty for the n800 (8 maplog files, 1.5 GB) and n1200 (12 files, 4.8 GB) test sims.
+# Walltime: the forest read is paid once; each n800 scan is ~7 min at min_mult=100 (n1200 ~32 min),
+# and ~25 min for a no-cut n800 (min_mult=1, 3.2M tracks). Scale walltime with the point count -- a
+# kill loses the remaining points.
+# Queue: the default is `debug` at 1 h, which fits ONE no-cut n800 scan and nothing more. Any sweep,
+# any n1200, or min_mult=1 on a larger sim needs `qsub -q capacity` and a longer -l walltime.
 
 #PBS -A Abacus
 #PBS -N group_scan
 #PBS -k doe
-#PBS -q capacity
+#PBS -q debug
 #PBS -j oe
 #PBS -l select=1
 #PBS -l walltime=01:00:00
 #PBS -l filesystems=home_fs:flare_fs
 #PBS -l place=scatter
-#PBS -o analysis_data/group_scan.out
+#PBS -o analysis_data/
+# -o names a DIRECTORY (trailing slash): PBS appends its default group_scan.o<jobid>, so
+# concurrent jobs no longer overwrite one shared analysis_data/group_scan.out.
 
 cd $HOME/abacus
 . env/aurora.sh
-cd $HOME/MAP_analysis   # relative Images/ and analysis_data/ paths resolve here
+cd $HOME/MAP_analysis   # relative Images/, analysis_data/ and pbs/sweeps/ paths resolve here
 
-SIMDIR=${SIMDIR:-/flare/Abacus/AbacusAurora/AbacusAurora_rockV2_c000_ph390_n1200}
-OUT=${OUT:-/flare/Abacus/ajohnson/group_scan/$(basename $SIMDIR)}
+SIMDIR=${SIMDIR:-/flare/Abacus/AbacusAurora/AbacusAurora_rockV2_c000_ph390_n800}
 MINMULT=${MINMULT:-100}
+SWEEP=${SWEEP:-}
 EXTRA=${EXTRA:-}
 
-echo "$(date): sim=$SIMDIR out=$OUT min_mult=$MINMULT extra='$EXTRA'"
-python utilities/run_group_scan.py "$SIMDIR" --out "$OUT" --min-mult "$MINMULT" --workers 32 $EXTRA
+if [ -n "$SWEEP" ]; then
+    OUT=${OUT:-/flare/Abacus/ajohnson/group_scan/$(basename $SIMDIR)_$(basename $SWEEP .json)}
+    SWEEP_ARG="--sweep $SWEEP"
+else
+    OUT=${OUT:-/flare/Abacus/ajohnson/group_scan/$(basename $SIMDIR)}
+    SWEEP_ARG=""
+fi
+
+echo "$(date): sim=$SIMDIR out=$OUT min_mult=$MINMULT sweep='$SWEEP' extra='$EXTRA'"
+python utilities/run_group_scan.py "$SIMDIR" --out "$OUT" --min-mult "$MINMULT" --workers 32 \
+    $SWEEP_ARG $EXTRA
 echo "$(date): done"

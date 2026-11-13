@@ -1,0 +1,5 @@
+[
+ {"name": "fiducial"},
+ {"name": "mf_9p0",      "mass_factor": 9.0},
+ {"name": "sodelta_100", "so_delta": 100.0}
+]

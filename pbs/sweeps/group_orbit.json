@@ -1,0 +1,24 @@
+[
+ {"name": "fiducial"},
+
+ {"name": "sf_5p0", "search_factor": 5.0},
+
+ {"name": "tf_1p0", "track_factor": 1.0},
+ {"name": "tf_1p5", "track_factor": 1.5},
+ {"name": "tf_3p0", "track_factor": 3.0, "search_factor": 5.0},
+ {"name": "tf_4p0", "track_factor": 4.0, "search_factor": 5.0},
+
+ {"name": "phi_first_20", "phi_first_deg": 20.0},
+ {"name": "phi_first_30", "phi_first_deg": 30.0},
+ {"name": "phi_first_60", "phi_first_deg": 60.0},
+ {"name": "phi_first_90", "phi_first_deg": 90.0},
+
+ {"name": "phi_lower_m0p50", "phi_lower": -0.5},
+ {"name": "phi_lower_m0p95", "phi_lower": -0.95},
+
+ {"name": "leave_2p0", "leave_factor": 2.0},
+ {"name": "leave_5p0", "leave_factor": 5.0},
+ {"name": "leave_off", "leave_factor": null},
+
+ {"name": "merge_member", "merge_rule": "member"}
+]

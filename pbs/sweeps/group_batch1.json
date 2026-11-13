@@ -1,0 +1,21 @@
+[
+ {"name": "fiducial"},
+
+ {"name": "mf_1p5",   "mass_factor": 1.5},
+ {"name": "mf_3p0",   "mass_factor": 3.0},
+ {"name": "mf_6p75",  "mass_factor": 6.75},
+ {"name": "mf_9p0",   "mass_factor": 9.0},
+ {"name": "mf_13p5",  "mass_factor": 13.5},
+
+ {"name": "nsettle_0",  "n_settle": 0},
+ {"name": "nsettle_1",  "n_settle": 1},
+ {"name": "nsettle_6",  "n_settle": 6},
+ {"name": "nsettle_12", "n_settle": 12},
+
+ {"name": "fmin_0p05", "f_min": 0.05},
+ {"name": "fmin_0p10", "f_min": 0.1},
+ {"name": "fmin_0p40", "f_min": 0.4},
+ {"name": "fmin_0p60", "f_min": 0.6},
+
+ {"name": "ever_primary", "ever_rule": "primary"}
+]

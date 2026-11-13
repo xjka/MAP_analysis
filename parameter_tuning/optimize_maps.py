@@ -98,7 +98,7 @@ from skopt.space import Real  # noqa: E402
 # error model, ...) -- anything loss_config() can't see from the settings
 # alone. Every history record computed under an older version is then
 # recomputed.
-LOSS_VERSION = 1
+LOSS_VERSION = 2   # 2: unweighted r^2 residual (1: Poisson-normalized)
 
 HISTORY_NAME = "optimize_maps_history.json"
 SPEC_NAME = "param_spec.json"
@@ -604,25 +604,30 @@ def _check_maps_formed(rundir) -> None:
 
 def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
                  target: dict | None = None) -> float:
-    """Loss = chi-square-like distance between Abacus and reference xi over (z, r).
+    """Loss = squared distance between Abacus and reference ``r^2 xi`` over (z, r).
 
     Pass either a ``rundir`` (the maplog is read from it) or an already-loaded
     ``maplog`` dict. Raises NoMapsFormed if ``rundir`` positively formed no MAPs.
 
     For each comparison redshift, select the maplog timeslice nearest that z,
     abundance-match on MAP multiplicity (get_map_xi), and compare to the
-    cached reference target. The residual is on ``r^2 * xi`` (how these
-    curves are read by eye), normalized by the combined Poisson error so
-    noisy/empty bins don't dominate:
+    cached reference target:
 
-        L = sum_{z,r} ( r^2 (xi_map - xi_ref) )^2 / ( (r^2 sigma)^2_map + ..._ref )
+        L = sum_{z,r} ( r^2 (xi_map - xi_ref) )^2        [(Mpc/h)^4]
+
+    Deliberately unweighted by any error model: the goal is to recover the
+    fiducial xi at a different particle mass, and Poisson-only errors (no
+    sample variance) mis-weighted the bins -- with them the r^2 cancelled and
+    large-r bins with tiny pair-count errors dominated. The r^2 factor flattens
+    the roughly power-law xi so bins aren't weighted by xi's absolute scale.
+    With log-spaced r bins each bin covers an equal d(ln r).
 
     CAVEAT: merger criteria are hard thresholds, so the loss is expected to
     be locally piecewise-flat with steps -- why the optimizer is a GP
     surrogate rather than a gradient method.
 
-    TODO: decide whether to weight redshifts, fit log(xi) instead of r^2 xi,
-    or add an abundance/HOD penalty term. Bump LOSS_VERSION if you do.
+    TODO: decide whether to weight redshifts or add an abundance/HOD penalty
+    term. Bump LOSS_VERSION if you do.
     """
     if target is None:
         target = reference_target()
@@ -635,16 +640,15 @@ def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
 
     loss = 0.0
     w = CFG.r_cent ** 2
-    for z, (xi_ref, err_ref) in target.items():
+    for z, (xi_ref, _err_ref) in target.items():
         ts, _zm = map_step_for_redshift(maplog, z)
         t0 = time.perf_counter()
-        xi_map, err_map = get_map_xi(maplog, ts, CFG.r_edges, abundance=CFG.abundance,
-                                     max_p=np.inf, nthreads=_nthreads())
+        xi_map, _err_map = get_map_xi(maplog, ts, CFG.r_edges, abundance=CFG.abundance,
+                                      max_p=np.inf, nthreads=_nthreads())
         print(f"[compute_loss] z={z}: get_map_xi in {time.perf_counter() - t0:.1f} s")
-        num = (w * (xi_map - xi_ref)) ** 2
-        den = (w * err_map) ** 2 + (w * err_ref) ** 2
-        good = np.isfinite(num) & np.isfinite(den) & (den > 0)
-        loss += float(np.sum(num[good] / den[good]))
+        resid2 = (w * (xi_map - xi_ref)) ** 2
+        good = np.isfinite(resid2)
+        loss += float(np.sum(resid2[good]))
     return loss
 
 

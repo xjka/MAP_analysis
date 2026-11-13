@@ -1,4 +1,4 @@
-"""Read-only analysis of the live flagship run's per-step timing files.
+"""Read-only analysis of an Abacus run's per-step timing files.
 
 Reads <log>/stepNNNN/stepNNNN.time.bin (one raw PerformanceSummary struct per MPI rank, laid out by
 <log>/timing_schema.json) and the sibling stepNNNN.state text files.  Nothing here writes, renames or
@@ -6,14 +6,19 @@ locks anything under the log directory: every access is open(..., 'r'), np.fromf
 Path.iterdir().  Only step directories with min_step <= N <= max_step are ever opened, so set max_step
 below the step that is being written.
 
+Any run works, not just the flagship: point `run_dir` at the simulation directory (the one holding
+log/, status.log and abacus.par) and open_run discovers the log dir, the last complete step, the job
+hostfile and the steps that ran with it.  See open_run and describe().
+
 Usage from the notebook (the data cache lives in the object `fd`, not in this module, so
 importlib.reload(flagship_analysis) after an edit keeps it):
 
     import importlib, flagship_analysis as fa
     importlib.reload(fa)
+    RUN_DIR = '/flare/Abacus/lgarrison/FlagshipLattice-9048965-1-block-eager1'
     if 'fd' not in globals():
-        fd = fa.open_run(max_step=211)
-    fa.configure(fd, max_step=211)
+        fd = fa.open_run(run_dir=RUN_DIR, group_axes=('x', 'z'))
+    fa.describe(fd)                        # what was discovered: log, steps, nodefile, rank grid
     fa.read_steps(fd)                      # reads only steps not yet cached
     fa.plot_overview(fd)
     fa.plot_groups(fd, axis='x')
@@ -44,6 +49,13 @@ DEFAULT_JOB_OUT = Path("/home/lgarrison/AbacusAurora/job/out")   # job logs, sca
 # checkpoint and ran steps 177..211.
 DEFAULT_NODEFILE = Path("/home/lgarrison/AbacusAurora/job/out/8948658/nodefile_part_000")
 DEFAULT_NODE_STEPS = (177, 211)
+
+_AUTO = object()        # open_run default meaning "discover it"; None means "do without it"
+
+# Run directories made by hashrun.sh are named <SimName>-<jobid>-<sim index>[-<node order>], e.g.
+# FlagshipLattice-9048965-1-block-eager1 = sim 1 of job 9048965, launched with the 'block-eager1' node order.
+# That name is what links a run to its job log (<job_out>/<jobid>/sim_<i>.out) and its hostfile.
+_RUN_DIR_RE = re.compile(r'^(?P<name>.+?)-(?P<job>\d{4,})-(?P<sim>\d+)(?:-(?P<order>.+))?$')
 
 FLAG_STATS = ('min', 'mean', 'max', 'sum')   # reductions over all ranks, kept for every field
 GROUP_STATS = ('min', 'mean', 'max')         # reductions over each group's ranks
@@ -177,6 +189,7 @@ def _ensure(fd):
     for k in ('data', 'strings', 'state', 'rank', 'groups', 'group_args', 'topo', 'skipped'):
         d.setdefault(k, {})
     d.setdefault('nranks', None)
+    d.setdefault('run_dir', fd.log.parent)
     d.setdefault('group_axes', ('x',))
     d.setdefault('group_fields', 'scalars')
     d.setdefault('keep_rank_fields', [])
@@ -203,37 +216,183 @@ def _set_group_paths(fd):
             assert p in scalar, f'group_fields: {".".join(p)} is not a scalar timing field'
 
 
-def open_run(max_step, log_dir=DEFAULT_LOG, min_step=0, group_axes=('x',), group_fields='scalars',
-             keep_rank_fields=(), nodefile=DEFAULT_NODEFILE, ranks_per_node=2, node_steps=DEFAULT_NODE_STEPS,
-             verbose=False):
+def parse_run_dir(run_dir):
+    """(name, job, sim, order) for a hashrun.sh run directory, or None if the name does not fit the
+    <SimName>-<jobid>-<sim index>[-<node order>] pattern (e.g. the hand-made flagship directories)."""
+    m = _RUN_DIR_RE.fullmatch(Path(run_dir).resolve().name)
+    if m is None:
+        return None
+    return SimpleNamespace(name=m.group('name'), job=m.group('job'),
+                           sim=int(m.group('sim')), order=m.group('order'))
+
+
+def find_job_log(run_dir, job_out=DEFAULT_JOB_OUT):
+    """The job log <job_out>/<jobid>/sim_<i>.out for this run directory, or None.  The run directory's
+    own name must appear in the log's first 200 lines, so a renamed or reused job dir is not accepted."""
+    info = parse_run_dir(run_dir)
+    if info is None:
+        return None
+    f = Path(job_out) / info.job / f'sim_{info.sim}.out'
+    try:
+        with open(f, 'r', errors='replace') as fp:
+            head = [next(fp, '') for _ in range(200)]
+    except OSError:
+        return None
+    return f if any(Path(run_dir).resolve().name in line for line in head) else None
+
+
+def find_nodefile(run_dir, job_out=DEFAULT_JOB_OUT):
+    """The job hostfile that placed this run's ranks, or None.  Looks in <job_out>/<jobid>/ for, in order,
+    the node-order file this sim was launched with (nodefile_order_<i>_<order>, written by the node-ordering
+    experiments), the old per-sim name (nodefile_part_<i:03d>), and finally a lone nodefile* if there is
+    exactly one.  Returns None rather than guessing when several candidates remain, since the wrong hostfile
+    silently mislabels every node."""
+    info = parse_run_dir(run_dir)
+    if info is None:
+        return None
+    d = Path(job_out) / info.job
+    names = []
+    if info.order:
+        names.append(f'nodefile_order_{info.sim}_{info.order}')
+    names.append(f'nodefile_part_{info.sim:03d}')
+    for n in names:
+        if (d / n).is_file():
+            return d / n
+    try:
+        rest = sorted(p for p in d.glob('nodefile*') if p.is_file() and p.stat().st_size)
+    except OSError:
+        return None
+    return rest[0] if len(rest) == 1 else None
+
+
+def job_step_range(run_dir, job_out=DEFAULT_JOB_OUT):
+    """(first, last) step in the per-step table of this run's job log, or None.  These are the steps that ran
+    with that job's hostfile, which is what the node-placement analyses need (fd.node_steps).  A run restarted
+    across several jobs has one such range per job, so only the named job's steps are returned."""
+    f = find_job_log(run_dir, job_out)
+    if f is None:
+        return None
+    rows = []
+    try:
+        with open(f, 'r', errors='replace') as fp:
+            for line in fp:
+                r = _ROW_RE.match(line)
+                if r:
+                    rows.append(int(r.group(1)))
+    except OSError:
+        return None
+    return (min(rows), max(rows)) if rows else None
+
+
+def run_finished(run_dir):
+    """True if the run directory's status.log says the simulation reached its final redshift.  When it has
+    not, open_run's automatic max_step leaves out the newest step, which may still be being written."""
+    try:
+        with open(Path(run_dir) / 'status.log', 'r', errors='replace') as fp:
+            txt = fp.read()
+    except OSError:
+        return False
+    return 'Simulation completed successfully' in txt or 'Invocation complete' in txt
+
+
+def complete_steps(log_dir, itemsize):
+    """Sorted step numbers under log_dir whose time.bin is a nonzero whole number of records."""
+    out = []
+    for d in Path(log_dir).iterdir():
+        m = re.fullmatch(r'step(\d+)', d.name)
+        if not (m and d.is_dir()):
+            continue
+        try:
+            size = (d / f'{d.name}.time.bin').stat().st_size
+        except OSError:
+            continue
+        if size and size % itemsize == 0:
+            out.append(int(m.group(1)))
+    return sorted(out)
+
+
+def open_run(max_step=None, log_dir=None, run_dir=None, min_step=0, group_axes=('x',), group_fields='scalars',
+             keep_rank_fields=(), nodefile=_AUTO, ranks_per_node=2, node_steps=_AUTO,
+             job_out=DEFAULT_JOB_OUT, verbose=False):
     """Load the schema and return the run object `fd` (no step files are read yet).
 
-    max_step   : last step directory that may be opened (inclusive); required, so that a step that
-                 is still being written is never touched.
+    run_dir    : the simulation directory (holding log/, status.log, abacus.par).  Giving it is the easy
+                 path: log_dir, max_step, nodefile and node_steps are all discovered from it, and any of
+                 them passed explicitly wins.  Omitting both run_dir and log_dir uses DEFAULT_LOG.
+    log_dir    : the log directory itself, if it is not <run_dir>/log.
+    max_step   : last step directory that may be opened (inclusive).  None discovers it: the newest step
+                 with a complete time.bin, less the newest one if status.log does not say the run finished,
+                 so a step that is still being written is never read.
     group_axes : which group reductions to build: 'x' (fixed x), 'z' (fixed z), or both.
     group_fields: 'scalars' (every non-array, non-string timing field except GROUP_SKIP) or a list
                  of dotted names.  Costs about n_fields*3*n_groups*4 bytes per step.
     keep_rank_fields: dotted names whose full per-rank values are also kept (n_ranks*8 B per step).
-    nodefile   : the job hostfile that maps ranks to nodes (see DEFAULT_NODEFILE; None = no node names).
-    ranks_per_node: ranks per hostfile line (2 for the flagship).
+    nodefile   : the job hostfile that maps ranks to nodes (see find_nodefile); None = no node names, so the
+                 node-placement analyses (distance, rack contention, node names) are unavailable.
+    ranks_per_node: ranks per hostfile line (2 on Aurora).
     node_steps : (first, last) steps that ran with that nodefile; the node-placement analyses use only these
-                 steps by default."""
-    assert max_step is not None, 'set max_step to the last step dir that is safe to read'
+                 steps by default.  Discovered from the job log's step table (see job_step_range).
+    job_out    : directory of job logs, scanned for checkpoint events and for the hostfile."""
+    if log_dir is None:
+        log_dir = (Path(run_dir) / 'log') if run_dir is not None else DEFAULT_LOG
     log = Path(log_dir)
+    if run_dir is None:
+        run_dir = log.parent
+    run_dir = Path(run_dir)
+    found = {}
     with open(log / 'timing_schema.json', 'r') as fp:
         schema = json.load(fp)
     assert schema['format'] == 'abacus-timing-schema' and schema['schema_version'] == 1
     dtype = dtype_from_schema(schema['fields'], schema['itemsize'])
     assert dtype.itemsize == schema['itemsize']
     leaves = list(iter_leaves(schema['fields']))
-    fd = Run(log=log, schema=schema, dtype=dtype, leaves=leaves, min_step=min_step,
+
+    if max_step is None:
+        steps = complete_steps(log, dtype.itemsize)
+        assert steps, f'no stepNNNN/stepNNNN.time.bin with a whole number of records under {log}'
+        live = not run_finished(run_dir)
+        if live and len(steps) > 1:
+            steps = steps[:-1]
+        max_step = steps[-1]
+        found['max_step'] = f'{max_step}' + (' (run still going: newest step left out)' if live else '')
+    if nodefile is _AUTO:
+        nodefile = find_nodefile(run_dir, job_out)
+        if nodefile is None and log == DEFAULT_LOG:
+            nodefile = DEFAULT_NODEFILE          # the hand-named flagship run, whose job cannot be derived
+        found['nodefile'] = str(nodefile) if nodefile else 'none found (no node-placement analyses)'
+    if node_steps is _AUTO:
+        node_steps = job_step_range(run_dir, job_out)
+        if node_steps is None:
+            node_steps = DEFAULT_NODE_STEPS if log == DEFAULT_LOG else (min_step, max_step)
+        found['node_steps'] = str(tuple(node_steps))
+
+    fd = Run(log=log, run_dir=run_dir, schema=schema, dtype=dtype, leaves=leaves, min_step=min_step,
              max_step=max_step, group_axes=tuple(group_axes), group_fields=group_fields,
              keep_rank_fields=list(keep_rank_fields), nodefile=nodefile and Path(nodefile),
-             ranks_per_node=ranks_per_node, node_steps=node_steps)
+             ranks_per_node=ranks_per_node, node_steps=tuple(node_steps), job_out=Path(job_out))
     _ensure(fd)
     if verbose:
         print(f'schema hash {schema["schema_hash"]} | itemsize {dtype.itemsize} | {len(leaves)} leaf fields')
+        for k, v in found.items():
+            print(f'  discovered {k}: {v}')
     return fd
+
+
+def describe(fd):
+    """Print what this `fd` points at: run and log directory, step range, hostfile, and (once read_steps has
+    run) the rank grid and how many steps are cached."""
+    print(f'run      {getattr(fd, "run_dir", fd.log.parent)}')
+    print(f'log      {fd.log}')
+    print(f'steps    {fd.min_step}..{fd.max_step}   cached {len(selected(fd))}'
+          + (f'   skipped {len(fd.skipped)}' if fd.skipped else ''))
+    print(f'nodefile {fd.nodefile}   ({fd.ranks_per_node} ranks/node, valid for steps '
+          f'{fd.node_steps[0]}..{fd.node_steps[1]})')
+    print(f'job_out  {fd.job_out}')
+    if fd.topo:
+        print(f'grid     {fd.topo["size_x"]} x {fd.topo["size_z"]} (x, z) = {fd.nranks} ranks; '
+              f'group axes {fd.group_axes}')
+    else:
+        print('grid     unknown until read_steps(fd)')
 
 
 def configure(fd, **kw):
@@ -401,6 +560,8 @@ def selected(fd):
 def get(fd, name, stat='max'):
     """Array over selected steps of the all-rank reduction of field `name` (dotted path), shape
     (n_steps,) + leaf shape.  stat in FLAG_STATS, e.g. get(fd, 'slab_pipeline.kick_time', 'mean')."""
+    if stat not in FLAG_STATS:
+        raise ValueError(f'unknown stat {stat!r} for {name}; FLAG_STATS = {FLAG_STATS}')
     path, k = tuple(name.split('.')), FLAG_STATS.index(stat)
     return np.array([fd.data[s][path][k] for s in selected(fd)])
 
@@ -486,17 +647,21 @@ _CP_RE = re.compile(r'^# (\S+ \S+) Checkpoint step (\d+) (written|flushed)')
 _ROW_RE = re.compile(r'^\s*(\d+)\s+\d+\.\d+\s+[\d.]+\s+[\d.]+\s')
 
 
-def _parse_checkpoint_logs(job_out, run_name):
-    """Checkpoint events from the job logs <job_out>/*/sim_*.out whose first 200 lines name `run_name`.
+def _parse_checkpoint_logs(job_out, run_name, only=None):
+    """Checkpoint events from the job logs <job_out>/*/sim_*.out whose first 200 lines name `run_name`
+    (or just the log `only`, when the run directory already identifies its job).
     The log carries '# <date> <time> Checkpoint step N written ...' (the state at the end of step N is
     in the node-local cache) and '... flushed ...' (safe on the parallel file system) lines between the
     per-step table rows.  A flush line sits between rows M and M+1, so it completed during step M+1.
     Returns (sorted steps written, sorted steps during which a flush completed, job ids scanned)."""
     written, flush_done, jobs = set(), set(), []
-    try:
-        files = sorted(Path(job_out).glob('*/sim_*.out'))
-    except OSError:
-        return [], [], []
+    if only is not None:
+        files = [Path(only)]
+    else:
+        try:
+            files = sorted(Path(job_out).glob('*/sim_*.out'))
+        except OSError:
+            return [], [], []
     for f in files:
         try:
             with open(f, 'r', errors='replace') as fp:
@@ -533,7 +698,8 @@ def checkpoint_steps(fd, source='auto', refresh=False, verbose=False):
     if refresh or source not in fd.cp_cache:
         out = None
         if source in ('logs', 'auto'):
-            w, f, jobs = _parse_checkpoint_logs(fd.job_out, fd.log.parent.name)
+            rd = Path(getattr(fd, 'run_dir', fd.log.parent))
+            w, f, jobs = _parse_checkpoint_logs(fd.job_out, rd.name, only=find_job_log(rd, fd.job_out))
             if w or source == 'logs':
                 out = dict(written=w, flush_done=f, source=f'job logs ({len(jobs)} matching under {fd.job_out})')
         if out is None:

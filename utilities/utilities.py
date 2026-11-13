@@ -74,14 +74,28 @@ def H(z, H0=67.74*u.km/u.s/u.Mpc, Omega_M=0.3089, Omega_DE=0.6911):
     return H0.value*np.sqrt((1+z)**3*Omega_M + Omega_DE)
 
 def get_threshold(mass,BoxSize,guess=1e2,abundance=[5.01e-3,]):
+    """Mass (or multiplicity) threshold that selects the top ``abundance * BoxSize**3``
+    objects, one per requested abundance.
+
+    Only objects above ``guess`` are candidates, so an abundance asking for more objects
+    than that leaves is not achievable: ``N`` is clamped to the candidate count and the
+    threshold becomes the smallest candidate (the most permissive cut possible), rather
+    than raising IndexError.  ``N`` is likewise clamped up to 1, since ``mass[-0]`` would
+    silently return the *smallest* candidate instead of the largest.
+
+    Returns a float array of shape ``(len(np.atleast_1d(abundance)),)``.
+    """
     abundances = np.atleast_1d(abundance)
-    Nmass = len(mass)
-    mass    = np.copy(mass)
+    mass    = np.asarray(mass)
     mass    = np.sort(mass[mass>guess])
-    threshs = np.empty_like(abundances)
+    if mass.size == 0:
+        raise ValueError(f'no objects above guess={guess:g}, so no abundance threshold exists')
+    volume  = BoxSize.value**3
+    threshs = np.empty_like(abundances, dtype=float)
     for i,n in enumerate(abundances):
-        n = np.min([Nmass/BoxSize.value**3, n])
-        N = int(n*BoxSize.value**3)
+        # cap against the CANDIDATE count (post-guess), not the raw input length
+        N = int(np.min([mass.size/volume, n])*volume)
+        N = min(max(N, 1), mass.size)     # keep -N a valid index into the candidates
         threshs[i]        = mass[-N]
     return threshs
 
@@ -1597,6 +1611,44 @@ def _xi_plot_values(r, xi, poisson, plot_ratio=False, ref=None):
     return y, yerr
 
 
+def _widen_for_legends(fig, legends, grid_w, pad=0.15):
+    """Grow ``fig`` to the right until every legend in ``legends`` fits beside it.
+
+    Legends anchored outside their axes are not clipped, but they do run off the
+    edge of the figure, so the space has to be made for them. How wide a legend
+    actually is depends on the font and on every label's text, which only the
+    renderer knows -- so it is measured here rather than estimated, and the
+    figure is widened by the measured overhang. The axes region keeps the size
+    and position it had in the original ``grid_w``-wide figure (both margins are
+    rescaled by the width change), so only blank space is added: the panels
+    themselves are untouched.
+
+    No-ops if the legends already fit or if the backend has no renderer to
+    measure with (the legends are then only as visible as that backend's own
+    cropping makes them).
+    """
+    if not legends:
+        return
+    try:
+        renderer = fig.canvas.get_renderer()
+    except AttributeError:          # e.g. a vector backend before its first draw
+        try:
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+        except Exception:           # noqa: BLE001 - layout is cosmetic, never fatal
+            return
+    fig_w, fig_h = fig.get_size_inches()
+    # right edge of the widest legend, in inches from the figure's left edge
+    far = max(leg.get_window_extent(renderer).x1 for leg in legends) / fig.dpi
+    extra = far + pad - fig_w
+    if extra <= 0:
+        return
+    new_w = fig_w + extra
+    sp = fig.subplotpars
+    fig.set_size_inches(new_w, fig_h)
+    fig.subplots_adjust(left=sp.left * fig_w / new_w, right=sp.right * fig_w / new_w)
+
+
 def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                                    row_names=None,
                                    plot_tng2=False, plot_tng1=False,
@@ -1616,6 +1668,7 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                                    xi_cache_dir=None, xi_cache_keys=None,
                                    default_cache_key=None,
                                    show_redshift_in_legend=True,
+                                   legend_loc='row', legend_fontsize='small',
                                    ylim=None, yticks=None,
                                    weighted=False):
     """Compare MAP correlation functions across maplogs on a shared grid.
@@ -1700,9 +1753,11 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         maplog (including ``map_default``) (default 5e-2, i.e. agreement to
         one decimal place). A request with no match within ``ztol`` prints a
         warning (identifying the mismatched snapshot/timeslice) and proceeds
-        using the nearest available one anyway; the actual redshift used is
-        drawn into that curve's legend label, so the mismatch is visible and
-        the caller can judge whether it's acceptable.
+        using the nearest available one anyway, so the caller can judge whether
+        it's acceptable. With a per-panel ``legend_loc`` the redshift actually
+        used is also drawn into that curve's legend label; a 'row'/'figure'
+        legend covers every column at once and so carries no redshift, leaving
+        the printed warning as the only notice.
     rmin, rmax, nbins : float, float, int
         Log-spaced separation binning (Mpc/h) for the pair counts.
     type_str : str
@@ -1753,7 +1808,31 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         If True (default), every legend entry carries its ``z=...`` redshift.
         If False the redshift is dropped (it is still in the column titles), so
         only the descriptive labels in the left-most column remain; columns left
-        with no labelled curves get no legend.
+        with no labelled curves get no legend. Ignored (treated as False) by the
+        'row' and 'figure' ``legend_loc`` modes, whose single legend describes
+        every column and so cannot carry one column's redshift.
+    legend_loc : {'row', 'figure', matplotlib loc string, None}
+        Where the legends go. The panels touch (``wspace=0``), so a legend drawn
+        *inside* a panel that is wider than ``panel_size[0]`` spills into the
+        next column, where that panel's opaque background paints over the
+        overflow -- a long label (e.g. a full parameter set) therefore shows up
+        clipped, or not at all, while a short one in the next column shows fine.
+        The default ``'row'`` avoids this: one legend per row, placed outside
+        the grid to the right of the last column, with the figure widened by the
+        legends' measured width to make room for them, so every entry is always
+        fully visible. Its entries
+        are the left-most column's curves (the only ones carrying the
+        descriptive ``labels``); the same curves in the same colors recur in
+        every column of the row, so one legend describes the whole row.
+        ``'figure'`` draws a single legend for the whole grid, below it, built
+        the same way from the top-left panel (for when every row draws the same
+        set of curves). Any matplotlib location string ('best', 'upper right',
+        ...) instead puts a legend inside every panel at that location --
+        'best' is matplotlib's own per-panel choice, so it moves around from
+        panel to panel and is the one setting that can clip. ``None`` draws no
+        legend at all.
+    legend_fontsize : str or float
+        Font size of the legend text (any matplotlib ``fontsize``).
     plot_ratio : int {0, 1, 2}
         0 (or False): plot ``r^2 xi(r)``. 1 (or True): plot every curve as its
         ratio to a reference correlation function of that column instead of
@@ -2013,8 +2092,13 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         """Legend text for one curve: every column gets the redshift (unless
         ``show_redshift_in_legend`` is off), but only the left-most column also
         carries the descriptive ``base`` label -- every other column would
-        otherwise just repeat it once per row."""
-        if not show_redshift_in_legend:
+        otherwise just repeat it once per row.
+
+        A 'row'/'figure' legend stands for every column at once, so a per-column
+        redshift in it would be wrong for all but the column it was taken from:
+        those modes get the descriptive label alone, whatever
+        ``show_redshift_in_legend`` says."""
+        if not show_redshift_in_legend or legend_loc in ('row', 'figure'):
             return base if (col == 0 and base) else '_nolegend_'
         z_str = f'z={z:.3f}'
         return f'{base} ({z_str})' if (col == 0 and base) else z_str
@@ -2101,8 +2185,10 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
 
             ax.set(xscale=xscale)
             ax.grid()
-            if ax.get_legend_handles_labels()[0]:   # none if every label was suppressed
-                ax.legend(fontsize='small')
+            # 'row'/'figure' legends are drawn once, after the grid is filled
+            if (legend_loc not in (None, False, 'row', 'figure')
+                    and ax.get_legend_handles_labels()[0]):   # none if every label was suppressed
+                ax.legend(loc=legend_loc, fontsize=legend_fontsize)
             if row == 0:
                 man,exp = get_sci_not(abundance)
                 ax.set_title(f'z = {z_req:.2f}') # , $n={:.1f}\times 10^{{{:d}}}\;\;[h^{{3}}Mpc^{{-3}}]$'.format(z_req,man,exp))
@@ -2132,6 +2218,26 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
             hw = (hi - lo) / 2
             d  = 0.2 if hw > 0.2 else 0.1 if hw > 0.1 else 0.05
             axes[row, 0].set_yticks([1 - d, 1.0, 1 + d])
+
+    # One legend per row (or one for the figure), outside the grid: a row draws
+    # the same curves in the same colors in every one of its columns, so the
+    # left-most panel's handles -- the ones carrying the descriptive labels --
+    # describe the whole row. Anchored past the right edge of the last column,
+    # where no other panel can paint over it.
+    if legend_loc == 'row':
+        legends = []
+        for row in range(nrows):
+            handles, lbls = axes[row, 0].get_legend_handles_labels()
+            if handles:
+                legends.append(axes[row, -1].legend(
+                    handles, lbls, loc='center left', bbox_to_anchor=(1.02, 0.5),
+                    borderaxespad=0., fontsize=legend_fontsize))
+        _widen_for_legends(fig, legends, panel_size[0] * ncols)
+    elif legend_loc == 'figure':
+        handles, lbls = axes[0, 0].get_legend_handles_labels()
+        if handles:
+            fig.legend(handles, lbls, loc='upper center', bbox_to_anchor=(0.5, 0.0),
+                       ncol=min(len(handles), 3), fontsize=legend_fontsize)
 
     # shared axis labels on the outer edge only
     for ax in axes[-1, :]:
@@ -6409,3 +6515,263 @@ def get_particle_pos_tng(basePath,snapno,partType,max_p=5e7, return_vel=False):
         return pos[:totstored,:], vel[:totstored,:]
     else:
         return pos[:totstored,:]
+
+# Mean collision velocity vs redshift for one run, from the aggregated history.asdf
+# (gather it first with `python -m abacus.post.history <rdir>`). v_names / n_names are
+# MapCollisionStats field names (e.g. ['v_form_used'], ['N_form_used']); several names
+# are summed (e.g. used + used_mix).
+
+def collision_velocity_vs_z(rdir, v_names, n_names):
+    asdf_path = Path(rdir) / "history.asdf"
+    if not asdf_path.is_file():
+        raise FileNotFoundError(
+            f"{asdf_path} not found; gather it first with "
+            f"`python -m abacus.post.history {rdir}`")
+    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+        map_collision = af['timing']['gfc_report']['map_collision']
+        names = map_collision['data_names']
+        mc = map_collision['data'].sum(axis=1)                  # sum over ranks -> (n_steps, n_fields)
+        n = sum(mc[:, names[k]] for k in n_names)               # N collisions, per step
+        v = sum(mc[:, names[k]] for k in v_names)               # summed velocity, per step
+        z = np.asarray(af['state']['Redshift'])
+
+    keep = n > 0                                    # drop steps with no collisions of this type
+    z, vmean = z[keep], v[keep] / n[keep]
+    order = np.argsort(z)
+    return z[order], vmean[order]
+
+# gm_dicts for the same runs as the N_map-vs-z sweep above, read from the
+# equivalently-named matches (Images/gm_dict_<run>_tng_z0.20.pkl, produced by
+# make_map_tng_galaxy_dict_pos). <run> is the dir name minus the sim prefix.
+def read_gm_dict(rdir, z=0.20):
+    #id_str = rdir.rstrip('/').rsplit('TNG300-3-Dark-Abacus_', 1)[-1]
+    #with open(f'Images/gm_dict_{id_str}_tng_z{z:.2f}.pkl', 'rb') as f:
+    with open(rdir, 'rb') as f:
+        return pickle.load(f)
+
+# formation, accretion & merger velocities (used only, no used_mix) for a
+# single run vs z. Reads the aggregated history.asdf (new schema: everything
+# lives under the "timing" group, not "data"; gather it first with
+# `python -m abacus.post.history <rdir>` if missing). Mirrors plot_event_counts.
+def plot_vels(vel_dir):
+    specs = [
+        (r"new $\langle v_{rms} \rangle$", colormaps['viridis'](0.3),   '.', 'v_form_used', 'N_form_used'),
+        (r"accreted $\sqrt{\langle v_{rel}^2\rangle}$", 'tomato',  '.', 'v_accr_used', 'N_accr_used'),
+        (r"merger $\sqrt{\langle v_{rel}^2\rangle}$",   colormaps['viridis'](0.7), '.', 'v_merg_used', 'N_merg_used'),
+    ]
+
+    asdf_path = Path(vel_dir) / "history.asdf"
+    if not asdf_path.is_file():
+        raise FileNotFoundError(
+            f"{asdf_path} not found; gather it first with "
+            f"`python -m abacus.post.history {vel_dir}`")
+    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+        map_collision = af['timing']['gfc_report']['map_collision']
+        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
+        mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
+        z_all = np.asarray(af['state']['Redshift'])
+
+    fig, ax = plt.subplots(1, figsize=(9, 5))
+    for title, c, marker, v_name, n_name in specs:
+        n = mc[:, data_names[n_name]]
+        keep = n > 0                                 # drop steps with no collisions of this type
+        vmean = mc[keep, data_names[v_name]] / n[keep]
+        z = z_all[keep]
+        order = np.argsort(z)
+        ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=6, color=c, label=title)
+
+    ax.set(xscale='log', xlabel='redshift [$z$]', ylabel=r'$v\;\;[km/s]$')
+    ax.invert_xaxis()                                # high-z left, low-z right
+    ax.grid()
+    ax.legend(markerscale=2)
+
+    ax1 = ax.secondary_yaxis('right', functions=(lambda v: (0.5*mu*m_p*(v*u.km/u.s)**2/k_B).to(u.K).value, lambda T: np.sqrt((2*(T*u.K)*k_B/mu/m_p).to(u.km**2/u.s**2).value)))
+    ax1.set_ylabel(r'T [K]',rotation=270, labelpad=13)
+    ax1.set(yscale='log')
+
+    plt.show()
+    fig.savefig('../'+f'Images/velocities_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+
+# accretion separation to the MAP particle vs z (used only, no used_mix), with a
+# fill_between showing the per-step variance across events. MapCollisionStats only
+# tracks separation for accretion (sep=28, sep_var=30, N=18); merger events have no
+# separation field, so plot_separation() plots accretion only.
+def plot_separation(vel_dir):
+    specs = [
+        (r"accreted $\langle r \rangle$", colormaps['Oranges'](0.7), '.', [28], [30], [18]),
+    ]
+
+    fig, ax = plt.subplots(1, figsize=(9, 5))
+    for title, c, marker, sep_slots, sep_var_slots, n_slots in specs:
+        asdf_path = Path(vel_dir) / "timing_log.asdf"
+        if not asdf_path.is_file():
+            raise FileNotFoundError(
+                f"{asdf_path} not found; gather it first with "
+                f"`python -m abacus.post.timings {vel_dir}`")
+        with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+            mc = af['data']['gfc_report']['map_collision']['data'].sum(axis=1)  # sum over ranks -> (n_steps, 30)
+            n = mc[:, n_slots].sum(axis=1)                                     # N collisions (used + mix), per step
+            z = np.asarray(af['state']['Redshift'])
+
+        keep = n > 0                                # drop steps with no collisions of this type
+        sep_mean = mc[keep][:, sep_slots].sum(axis=1) / n[keep]
+        sep_var = mc[keep][:, sep_var_slots].sum(axis=1) / n[keep]
+        sep_std = np.sqrt(sep_var)
+        z = z[keep]
+        order = np.argsort(z)
+        z, sep_mean, sep_std = z[order], sep_mean[order], sep_std[order]
+        sep_mean *= 1e3*(1+z)
+        sep_std *= 1e3*(1+z)
+        ax.plot(z, sep_mean, marker=marker, ls='none', ms=6, color=c, label=title)
+        ax.fill_between(z, sep_mean - sep_std, sep_mean + sep_std, color=c, alpha=0.8)
+
+    ax.set(xscale='log', xlabel='redshift [$z$]', ylabel=r'separation $[kpc/h]$')
+    ax.invert_xaxis()                                # high-z left, low-z right
+    ax.grid()
+    ax.legend(markerscale=2)
+
+    plt.show()
+    fig.savefig(f'../Images/separations_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)#
+    return z,sep_mean
+
+# formation, accretion & merger event counts (used + used_mix) for a single run vs z.
+# Reads the aggregated history.asdf (new schema: everything lives under the
+# "timing" group, not "data"; gather it first with
+# `python -m abacus.post.history <rdir>` if missing).
+def plot_event_counts(vel_dir):
+    specs = [
+        ("formation", colormaps['viridis'](0.3),   '.', ['N_form_used', ]),
+        ("accretion", 'tomato', '.', ['N_accr_used', ]),
+        ("merger",    colormaps['viridis'](0.7),  '.', ['N_merg_used', ]),
+    ]
+
+    asdf_path = Path(vel_dir) / "history.asdf"
+    if not asdf_path.is_file():
+        raise FileNotFoundError(
+            f"{asdf_path} not found; gather it first with "
+            f"`python -m abacus.post.history {vel_dir}`")
+    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+        map_collision = af['timing']['gfc_report']['map_collision']
+        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
+        mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
+        z_all = np.asarray(af['state']['Redshift'])
+
+    fig, ax = plt.subplots(1, figsize=(9, 5))
+    for title, c, marker, names in specs:
+        n_slots = [data_names[name] for name in names]
+        n = mc[:, n_slots].sum(axis=1)               # used + used_mix count, per step
+        keep = n > 0                                 # drop steps with none of this type
+        z, n_keep = z_all[keep], n[keep]
+        order = np.argsort(z)
+        ax.plot(z[order], n_keep[order], marker=marker, ls='none', ms=6, color=c, label=title)
+
+    ax.set(xscale='log', yscale='log', xlabel='redshift [$z$]', ylabel='# events per step')
+    ax.invert_xaxis()                                # high-z left, low-z right
+    ax.grid()
+    ax.legend(markerscale=2)
+
+    plt.show()
+    fig.savefig(f'../Images/event_counts_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+
+# Cumulative fraction of total MAP mass (particle count) that entered through
+# formation vs accretion, as a function of time (z decreasing = time increasing).
+# size_form_used = # particles absorbed into *new* MAPs via formation.
+# size_accr_used includes the pre-existing MAP particle too (grpsize+=1 in
+# map_stats_used, FOF/tracers.cpp), so subtract N_accr_used to get the # of *new*
+# particles gained via accretion. Both size_*_used fields already fold in the
+# used_mix subset (map_stats_used increments the base counter unconditionally),
+# so no separate mix term is needed, matching plot_event_counts. Mergers just
+# recombine particles already counted here, so they add no new mass.
+def plot_npart(vel_dir):
+    asdf_path = Path(vel_dir) / "history.asdf"
+    if not asdf_path.is_file():
+        raise FileNotFoundError(
+            f"{asdf_path} not found; gather it first with "
+            f"`python -m abacus.post.history {vel_dir}`")
+    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+        map_collision = af['timing']['gfc_report']['map_collision']
+        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
+        mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
+        z_all = np.asarray(af['state']['Redshift'])
+
+    n_form = mc[:, data_names['size_form_used']]
+    n_accr = mc[:, data_names['size_accr_used']] - mc[:, data_names['N_accr_used']]
+
+    order = np.argsort(z_all)[::-1]   # chronological: high z (early) -> low z (late)
+    z = z_all[order]
+    cum_form = np.cumsum(n_form[order])
+    cum_accr = np.cumsum(n_accr[order])
+    total = InputFile(vel_dir+'/abacus.par')['NP']/100 #cum_form[-1] + cum_accr[-1]   # every MAP particle enters via formation or accretion
+
+    fig, ax = plt.subplots(1, figsize=(9, 5))
+    ax.plot(z, n_form[order] , ls='-', marker='.', ms=6, color=colormaps['viridis'](0.3), label='formation')
+    ax.plot(z, n_accr[order] , ls='-', marker='.', ms=6, color='tomato', label='accretion')
+    ax.plot(z, (n_form[order]+n_accr[order]), ls='-', marker='.', ms=6, color='gray', label='total')
+    ax.set(xscale='log', yscale='log', xlabel='redshift [$z$]', ylabel=r'$N_{MAP}$', title=r'total $N_{MAP}$ per timestep')
+    ax.invert_xaxis()                                # high-z left, low-z right
+    ax.grid()
+    ax.legend(markerscale=2)
+    fig.savefig(f'../Images/npart_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+    
+    fig, ax = plt.subplots(1, figsize=(9, 5))
+    ax.plot(z, cum_form /total , ls='-', marker='.', ms=6, color=colormaps['viridis'](0.3), label='formation')
+    ax.plot(z, cum_accr /total , ls='-', marker='.', ms=6, color='tomato', label='accretion')
+    ax.plot(z, (cum_form+cum_accr) / total, ls='-', marker='.', ms=6, color='gray', label='total')
+    ax.set(xscale='log', xlabel='redshift [$z$]', title='fraction of mass in MAPs over time')
+    ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))#xmax=1, decimals=0))
+    ax.invert_xaxis()                                # high-z left, low-z right
+    ax.grid()
+    ax.legend(markerscale=2)
+
+    plt.show()
+    fig.savefig(f'../Images/npart_frac_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+
+# Mean multiplicity of formation-related groups vs z for a single run, from the
+# aggregated history.asdf (gather it first with `python -m abacus.post.history <rdir>`).
+# Sums over ranks, then divides the summed group size by the group count per step:
+#   new MAPs         size_form_used / N_form_used  (formation groups actually created,
+#                                                   incl. the used_mix subset)
+#   singlet-only L0  size_form_init / N_form_init  (the L0 groups formation searches in)
+#   mixed L0         size_mix_init  / N_mix_init   (singlets + >1 MAP; singlet and MAP counts
+#                                                   are only tallied combined, see map_stats_init
+#                                                   in FOF/tracers.cpp)
+# No variance band: MapCollisionStats has no sum of grpsize^2, so the per-step
+# spread across events is not recoverable from history.asdf.
+def plot_formation_stats(vel_dir, save=True):
+    specs = [
+        ("new MAPs",                     colormaps['viridis'](0.3), '.', 'size_form_used', 'N_form_used'),
+        ("singlet-only L0 groups",       'tomato',                  '.', 'size_form_init', 'N_form_init'),
+        ("mixed L0 groups (singlets + MAPs)", colormaps['viridis'](0.7), '.', 'size_mix_init', 'N_mix_init'),
+    ]
+
+    asdf_path = Path(vel_dir) / "history.asdf"
+    if not asdf_path.is_file():
+        raise FileNotFoundError(
+            f"{asdf_path} not found; gather it first with "
+            f"`python -m abacus.post.history {vel_dir}`")
+    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+        map_collision = af['timing']['gfc_report']['map_collision']
+        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
+        # sum over ranks -> (n_steps, n_fields); float64 so the +-FLT_MAX rho min/max
+        # sentinels don't overflow and large size sums keep precision
+        mc = map_collision['data'].sum(axis=1, dtype=np.float64)
+        z_all = np.asarray(af['state']['Redshift'])
+
+    fig, ax = plt.subplots(1, figsize=(9, 5))
+    for title, c, marker, size_name, n_name in specs:
+        n = mc[:, data_names[n_name]]
+        keep = n > 0                                 # drop steps with no groups of this type
+        mean = mc[keep, data_names[size_name]] / n[keep]
+        z = z_all[keep]
+        order = np.argsort(z)
+        ax.plot(z[order], mean[order], marker=marker, ls='none', ms=6, color=c, label=title)
+
+    ax.set(xscale='log', yscale='log', xlabel='redshift [$z$]', ylabel=r'mean multiplicity $\langle N \rangle$')
+    ax.invert_xaxis()                                # high-z left, low-z right
+    ax.grid()
+    ax.legend(markerscale=2)
+
+    if save:
+        fig.savefig(f'../Images/formation_stats_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+    plt.show()
+    return fig, ax

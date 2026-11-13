@@ -1,0 +1,57 @@
+#!/bin/bash -l
+
+# HBT-HERONS on snapshots converted by utilities/abacus_to_hbt.py (swiftsim layout).
+#
+#   qsub pbs/run_hbt.pbs
+#   qsub -v HBTDIR=/flare/Abacus/ajohnson/hbt/<sim>,START=0 pbs/run_hbt.pbs
+#
+# Variables (qsub -v): HBTDIR (the converter's OUT: has hbt.conf, snapshots/, subcat_swiftsim/),
+#   START (first snapshot index; HBT resumes from the catalogue of START-1, so a killed run restarts
+#   from the first unfinished snapshot), END (last index; default: MaxSnapshotIndex in hbt.conf).
+# Walltime: n800 (512M particles, 100 snapshots) took 2h10m at 8 ranks x 12 threads (~40 s per
+#   snapshot at z=5 rising to ~110 s at z=0). Larger sims need more; scale -l walltime.
+# Use the swiftsim layout ONLY: HBT's apostle reader at commit c728ee07 drops every particle's FOF
+#   host, so no satellites survive (see the abacus_to_hbt.py module docstring).
+
+#PBS -A Abacus
+#PBS -N hbt
+#PBS -k doe
+#PBS -q capacity
+#PBS -j oe
+#PBS -l select=1
+#PBS -l walltime=04:00:00
+#PBS -l filesystems=home_fs:flare_fs
+#PBS -l place=scatter
+#PBS -o analysis_data/
+
+cd $HOME/abacus
+. env/aurora.sh
+cd $HOME/MAP_analysis
+
+HBTDIR=${HBTDIR:-/flare/Abacus/ajohnson/hbt/AbacusAurora_rockV2_c000_ph390_n800}
+HBT=${HBT:-$HOME/HBT-HERONS/build/HBT}
+START=${START:-}
+END=${END:-}
+# the HDF5 HBT was BUILT against (build/CMakeCache.txt HDF5_DIR); no module puts it on the path
+export LD_LIBRARY_PATH=/opt/aurora/26.181.0/spack/unified/1.1.1/install/linux-x86_64/hdf5-1.14.6-h7d6au5/lib:$LD_LIBRARY_PATH
+export OMP_NUM_THREADS=12
+
+grep -q "^SnapshotFormat swiftsim" "$HBTDIR/hbt.conf" || {
+    echo "refusing: $HBTDIR/hbt.conf is not the swiftsim layout (run abacus_to_hbt.py --migrate-to-swift)" >&2
+    exit 1
+}
+if ldd "$HBT" | grep -q "not found"; then
+    ldd "$HBT" | grep "not found" >&2
+    exit 1
+fi
+
+# HBT with a start index but no end runs ONLY that snapshot (config_parser.cpp:413-417), so a
+# restart from START must name the end explicitly.
+if [ -n "$START" ] && [ -z "$END" ]; then
+    END=$(awk '$1 == "MaxSnapshotIndex" {print $2}' "$HBTDIR/hbt.conf")
+fi
+echo "$(date): HBT on $(hostname); dir=$HBTDIR start=${START:-first} end=${END:-last}"
+mpiexec -n 8 --ppn 8 --depth 12 --cpu-bind depth "$HBT" "$HBTDIR/hbt.conf" $START $END
+status=$?
+echo "$(date): HBT exit $status; $(ls -d $HBTDIR/subcat_swiftsim/[0-9]* 2>/dev/null | wc -l) snapshot catalogues"
+exit $status

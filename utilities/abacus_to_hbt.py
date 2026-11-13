@@ -1,14 +1,37 @@
 #!/usr/bin/env python3
-"""Rewrite Abacus Aurora timeslice particle files as Apostle/EAGLE-style HDF5 for HBT-HERONS.
+"""Rewrite Abacus Aurora timeslice particle files as HDF5 snapshots for HBT-HERONS.
 
-HBT-HERONS has no Abacus reader. Its `apostle` reader (src/io/apostle_io/apostle_io.cpp) takes the
-particles AND their FOF membership from the snapshot files themselves: each snapshot file holds
-PartType1/{Coordinates, Velocity, ParticleIDs, GroupNumber}, GroupNumber being the particle's FOF
-group (negative = in no group). Particle order is irrelevant: HBT sorts by group itself. So the
-snapshots stay in Abacus read order, and FOF labels are just one more column.
+HBT-HERONS has no Abacus reader, so we write a format one of its readers takes. Both supported
+readers take the particles AND their FOF membership from the snapshot files themselves (one FOF id
+per particle); particle order is irrelevant because HBT sorts by group itself. So the snapshots stay
+in Abacus read order, and FOF labels are just one more column.
+
+--format swiftsim (DEFAULT). SWIFT layout read by src/io/swiftsim_io: PartType1/{Coordinates,
+    Velocities, ParticleIDs, Masses, FOFGroupIDs}, each with an `a-scale exponent` attribute, plus
+    the Header / Cosmology / Units / PhysicalConstants/CGS / Parameters metadata the reader requires.
+    Units are DECLARED in the file (Units group) and HBT adopts them, so hbt.conf carries none.
+    Ungrouped particles get FOF id SWIFT_NULL_GROUP (2^31-1, SWIFT's own default, declared in
+    Parameters/FOF:group_id_default): the reader's group loader requires the null id to sort AFTER
+    every real group id, so -1 is not allowed here. Masses are a constant, stored as an HDF5
+    fill-value dataset with no chunks ever written (no disk cost; reads return the fill value).
+--format apostle. EAGLE layout read by src/io/apostle_io: PartType1/{Coordinates, Velocity,
+    ParticleIDs, GroupNumber}, negative = in no group. DO NOT USE for HBT at commit c728ee07: that
+    reader never sets Particle_t::HostId (ParticleHost_t shadows it, apostle_io.h:33-36, and the
+    `p = *p_in` copy at apostle_io.cpp:491 slices it off), so ConstrainToSingleHost strips every
+    satellite outside FOF group 0 each snapshot. Kept only so old outputs remain describable.
+
+--migrate-to-swift converts snapshots ALREADY written in the apostle layout to the swiftsim layout
+in place, without re-reading the Abacus particles: datasets are renamed (Velocity -> Velocities,
+GroupNumber -> FOFGroupIDs with -1 rewritten to SWIFT_NULL_GROUP in place), Masses and the metadata
+are added, and the stored velocity convention (v_peculiar / sqrt(a)) is DECLARED via
+`a-scale exponent` = 0.5 rather than rewritten. Each step is idempotent, so a killed migration is
+simply rerun. The sim is read only for each epoch's header (H(z), softening).
 
   OUT/snapshots/snapshot_NNN/snap_NNN.<i>.hdf5     SnapshotPath = OUT/snapshots
-  OUT/subcat/                                      SubhaloPath (HBT's catalogues, written by HBT)
+  OUT/subcat_<format>/                             SubhaloPath (HBT's catalogues, written by HBT)
+  OUT/subcat_<format>/snapshotlist.txt             snapshot names for the swiftsim reader, whose
+                                                   default naming is 4-digit (snap_0099); this list
+                                                   points it at our 3-digit snapshot_NNN/snap_NNN
   OUT/hbt.conf, OUT/snapshots.txt                  config and id -> epoch table
 
 The sim directory is only ever READ. Everything is written under OUT (the script refuses an OUT
@@ -22,9 +45,10 @@ order, rows in file order), -1 = in no group. They can be given at conversion ti
 afterwards in place with --add-labels (appends the GroupNumber column to the snapshots already
 written; nothing is reordered or rewritten). HBT needs the GroupNumber column to run.
 
-Units written: Mpc/h, km/s, 1e10 Msun/h. HBT multiplies the stored Velocity by sqrt(a), so the
-physical peculiar velocities Abacus stores are written divided by sqrt(a). Snapshot id = index of
-the epoch in decreasing-z order (id 0 = earliest).
+Units: comoving Mpc/h, km/s, 1e10 Msun/h. Abacus stores physical peculiar velocities. swiftsim
+writes them unchanged with `a-scale exponent` 0 (HBT computes v * a^exp); apostle writes them
+divided by sqrt(a), because the apostle reader multiplies by sqrt(a). Snapshot id = index of the
+epoch in decreasing-z order (id 0 = earliest).
 
 Parallelism (one node): epochs are independent, so a pool of --workers processes each converts
 one whole epoch (read its files, write). Inside an epoch the output files are written by
@@ -38,6 +62,7 @@ shard with --rank/--nranks (epochs[rank::nranks]).
 
     python abacus_to_hbt.py SIM OUT --epochs all [--labels-dir DIR] [--workers 16] [--threads 4]
     python abacus_to_hbt.py SIM OUT --epochs all --add-labels --labels-dir DIR   # labels afterwards
+    python abacus_to_hbt.py SIM OUT --epochs all --migrate-to-swift              # apostle -> swiftsim
 """
 import argparse
 import faulthandler
@@ -59,8 +84,17 @@ import numpy as np
 MASS_UNIT_HMSUN = 1e10        # internal mass unit (HBT default MassInMsunh)
 NTYPES = 6
 DM = 1                        # PartType1
-NULL_GROUP = -1               # GroupNumber of a particle in no group (HBT: any negative)
+NULL_GROUP = -1               # apostle GroupNumber of a particle in no group (HBT: any negative)
 MAX_GROUP_NUMBER = 1 << 30    # HBT asserts HostId <= 1<<30 (its NullGroupId)
+SWIFT_NULL_GROUP = 2**31 - 1  # swiftsim FOFGroupIDs of a particle in no group: SWIFT's default
+                              #   FOF:group_id_default. Must exceed every real id (the reader sorts
+                              #   by id and asserts the null id comes last), so not -1.
+FORMATS = ("swiftsim", "apostle")
+# CGS constants declared in PhysicalConstants/CGS. HBT derives its units from them and from the Units
+# group, so they only need to be self-consistent with the Units we declare (SWIFT's own values).
+PARSEC_CGS = 3.08567758149e18
+SOLAR_MASS_CGS = 1.98841e33
+KM_CGS = 1.0e5
 # Nothing is ever written under these, whatever OUT is (the parent dir is group-writable)
 PROTECTED_ROOTS = ("/flare/Abacus/AbacusAurora",)
 # Peak bytes per particle in one epoch's worker: pos+vel+id (32) + the concatenation copy and one
@@ -145,16 +179,96 @@ def _fresh(path):
     return path
 
 
-def group_numbers(labels):
-    """FOF labels -> int32 GroupNumber: negative labels become -1; labels HBT cannot hold
-    (>= 2^30) are renumbered densely (0..G-1, order of first sorted label)."""
+def group_numbers(labels, null=NULL_GROUP):
+    """FOF labels -> int32 group ids: negative labels become `null` (NULL_GROUP for apostle,
+    SWIFT_NULL_GROUP for swiftsim); labels HBT cannot hold (>= 2^30) are renumbered densely
+    (0..G-1, order of first sorted label)."""
     labels = np.asarray(labels)
     if len(labels) and int(labels.max()) >= MAX_GROUP_NUMBER:
-        out = np.full(len(labels), NULL_GROUP, np.int32)
+        out = np.full(len(labels), null, np.int32)
         g = labels >= 0
         out[g] = np.unique(labels[g], return_inverse=True)[1].astype(np.int32)
         return out
-    return np.where(labels >= 0, labels, NULL_GROUP).astype(np.int32)
+    return np.where(labels >= 0, labels, null).astype(np.int32)
+
+
+def softenings(hdr):
+    """(comoving, max physical) softening in Mpc/h, as HBT wants them. Abacus softening is proper
+    (`ProperSoftening`) up to a comoving cap (`SofteningMax`); -1 = no physical cap."""
+    soft = float(hdr.get("SofteningLength", 0.0))
+    if int(hdr.get("ProperSoftening", 0)) and "SofteningMax" in hdr:
+        return float(hdr["SofteningMax"]), soft
+    return soft, -1.0
+
+
+def _fixed_str(x):
+    """A FIXED-length HDF5 string. HBT reads string attributes into a fixed char buffer
+    (hdf_wrapper.h:136-150), and HDF5 cannot convert a variable-length string (h5py's default for
+    str) to fixed, so every string attribute must be written this way."""
+    return np.bytes_(str(x))
+
+
+def write_swift_metadata(f, nfiles, n_this, n_total, epoch_hdr):
+    """Write (or overwrite) every Header / Cosmology / Units / PhysicalConstants / Parameters entry
+    the swiftsim reader reads (swiftsim_io.cpp:125-205). `epoch_hdr` is the Abacus header of THIS
+    epoch. Idempotent."""
+    h0 = float(epoch_hdr["H0"]) / 100.0
+    a_scale = float(epoch_hdr["ScaleFactor"])
+    omega_m = float(epoch_hdr["Omega_M"])
+    omega_l = float(epoch_hdr["Omega_DE"]) if "Omega_DE" in epoch_hdr else 1.0 - omega_m
+    box = float(epoch_hdr["BoxSize"])
+    if n_total >= 2**32:
+        raise ValueError("more than 2^32 particles: NumPart_Total_HighWord not implemented")
+    hd = f.require_group("Header")
+    hd.attrs["NumPartTypes"] = np.int32(NTYPES)
+    hd.attrs["NumFilesPerSnapshot"] = np.int32(nfiles)
+    hd.attrs["BoxSize"] = np.full(3, box)                      # SWIFT: a 3-vector, must be cubic
+    nt = np.zeros(NTYPES, np.int64); nt[DM] = n_this
+    hd.attrs["NumPart_ThisFile"] = nt
+    tot = np.zeros(NTYPES, np.uint32); tot[DM] = n_total
+    hd.attrs["NumPart_Total"] = tot
+    hd.attrs["NumPart_Total_HighWord"] = np.zeros(NTYPES, np.uint32)
+    hd.attrs["Scale-factor"] = a_scale
+    hd.attrs["Redshift"] = float(epoch_hdr["Redshift"])
+    co = f.require_group("Cosmology")
+    co.attrs["Scale-factor"] = a_scale
+    co.attrs["Omega_m"] = omega_m
+    co.attrs["Omega_lambda"] = omega_l
+    co.attrs["h"] = h0
+    # H(z) in internal units (1/U_t, U_t = (Mpc/h)/(km/s)) is 100 E(z). Abacus's HubbleNow is
+    # H(z)/H0 for its own cosmology (incl. the neutrino/smooth component), so use it rather than
+    # recomputing E(z) from Omega_m/Omega_lambda.
+    co.attrs["H [internal units]"] = 100.0 * float(epoch_hdr["HubbleNow"])
+    # internal units: length Mpc/h, mass 1e10 Msun/h, velocity km/s. HBT derives
+    # LengthInMpch = U_L/Mpc*h = 1, MassInMsunh = U_M/Msun*h = 1e10, VelInKmS = U_L/U_t/km = 1.
+    u_l = 1.0e6 * PARSEC_CGS / h0
+    u = f.require_group("Units")
+    u.attrs["Unit length in cgs (U_L)"] = u_l
+    u.attrs["Unit mass in cgs (U_M)"] = MASS_UNIT_HMSUN * SOLAR_MASS_CGS / h0
+    u.attrs["Unit time in cgs (U_t)"] = u_l / KM_CGS
+    c = f.require_group("PhysicalConstants").require_group("CGS")
+    c.attrs["parsec"] = PARSEC_CGS
+    c.attrs["solar_mass"] = SOLAR_MASS_CGS
+    soft_c, soft_p = softenings(epoch_hdr)
+    pa = f.require_group("Parameters")
+    pa.attrs["FOF:group_id_default"] = _fixed_str(SWIFT_NULL_GROUP)
+    pa.attrs["Gravity:comoving_DM_softening"] = _fixed_str(repr(soft_c))
+    # SWIFT has no "uncapped" value; a cap far above the comoving softening is equivalent.
+    pa.attrs["Gravity:max_physical_DM_softening"] = _fixed_str(repr(soft_p if soft_p > 0 else 1e3 * soft_c))
+
+
+def _swift_aexp(ds, aexp):
+    ds.attrs["a-scale exponent"] = np.float64(aexp)
+
+
+def create_swift_masses(g, m, mass):
+    """Constant per-particle mass as a fill-value dataset: chunked, no chunk ever written, so it
+    occupies no disk and every read returns `mass`."""
+    if "Masses" in g:
+        del g["Masses"]
+    kw = dict(chunks=(min(m, 1 << 20),)) if m > 0 else {}
+    d = g.create_dataset("Masses", shape=(m,), dtype="f4", fillvalue=np.float32(mass), **kw)
+    _swift_aexp(d, 0.0)
 
 
 def snapshot_file_name(snapid, i):
@@ -165,18 +279,21 @@ def snapshot_dir(out, snapid):
     return Path(out) / "snapshots" / f"snapshot_{snapid:03d}"
 
 
-def write_snapshot(out, snapid, pos, vel, ids, hdr, nfiles, labels=None, threads=4):
-    """Write PartType1 (Coordinates in [0, L), Velocity/sqrt(a), ParticleIDs, and GroupNumber if
-    `labels`) contiguously over `nfiles` files, by `threads` threads. Input positions are Abacus's
-    [-L/2, L/2). `labels`: raw FOF labels aligned to the particles (-1 = none)."""
+def write_snapshot(out, snapid, pos, vel, ids, hdr, nfiles, labels=None, threads=4, fmt="swiftsim"):
+    """Write PartType1 contiguously over `nfiles` files, by `threads` threads, in layout `fmt`
+    (see module doc). Positions go to [0, L) (input is Abacus's [-L/2, L/2)). `labels`: raw FOF
+    labels aligned to the particles (-1 = none); without them the FOF column is omitted."""
     import h5py
+    if fmt not in FORMATS:
+        raise ValueError(f"unknown format {fmt}")
+    swift = fmt == "swiftsim"
     box = float(hdr["BoxSize"])
     a_scale = float(hdr["ScaleFactor"])
     n = len(ids)
     omega_m = float(hdr["Omega_M"])
     omega_l = float(hdr["Omega_DE"]) if "Omega_DE" in hdr else 1.0 - omega_m
     mass = float(hdr["ParticleMassHMsun"]) / MASS_UNIT_HMSUN
-    gn = group_numbers(labels) if labels is not None else None
+    gn = group_numbers(labels, SWIFT_NULL_GROUP if swift else NULL_GROUP) if labels is not None else None
     if gn is not None and len(gn) != n:
         raise ValueError(f"{len(gn)} labels for {n} particles")
     final = snapshot_dir(out, snapid)
@@ -188,6 +305,8 @@ def write_snapshot(out, snapid, pos, vel, ids, hdr, nfiles, labels=None, threads
 
     def one(i, a, b):
         with h5py.File(tmp / snapshot_file_name(snapid, i), "w") as f:
+            if swift:
+                return _one_swift(f, i, a, b)
             h = f.create_group("Header")
             h.attrs["NumFilesPerSnapshot"] = np.int32(nfiles)
             h.attrs["BoxSize"] = box
@@ -219,6 +338,27 @@ def write_snapshot(out, snapid, pos, vel, ids, hdr, nfiles, labels=None, threads
                 if d_g is not None:
                     d_g[s0:s1] = gn[lo:hi]
 
+    def _one_swift(f, i, a, b):
+        m = int(b - a)
+        write_swift_metadata(f, nfiles, m, n, hdr)
+        g = f.create_group("PartType1")
+        d_x = g.create_dataset("Coordinates", shape=(m, 3), dtype="f4"); _swift_aexp(d_x, 1.0)
+        d_v = g.create_dataset("Velocities", shape=(m, 3), dtype="f4"); _swift_aexp(d_v, 0.0)
+        d_i = g.create_dataset("ParticleIDs", shape=(m,), dtype="i8"); _swift_aexp(d_i, 0.0)
+        create_swift_masses(g, m, mass)
+        d_g = None
+        if gn is not None:
+            d_g = g.create_dataset("FOFGroupIDs", shape=(m,), dtype="i4"); _swift_aexp(d_g, 0.0)
+        for s0 in range(0, m, SUBCHUNK):
+            s1, lo, hi = min(s0 + SUBCHUNK, m), a + s0, a + min(s0 + SUBCHUNK, m)
+            x = np.mod(pos[lo:hi].astype(np.float64) + box / 2, box).astype(np.float32)
+            x[x >= box] = 0.0
+            d_x[s0:s1] = x
+            d_v[s0:s1] = vel[lo:hi].astype(np.float32)        # physical peculiar, a-scale exponent 0
+            d_i[s0:s1] = ids[lo:hi]
+            if d_g is not None:
+                d_g[s0:s1] = gn[lo:hi]
+
     with ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
         for fut in [ex.submit(one, i, a, b) for i, (a, b) in enumerate(_split(n, nfiles))]:
             fut.result()
@@ -244,17 +384,21 @@ def add_labels(out, snapid, labels, threads=4):
     for f in files:
         with h5py.File(f, "r") as h:
             counts.append(int(h["Header"].attrs["NumPart_ThisFile"][DM]))
-    gn = group_numbers(labels)
+    swift = is_swift(out, snapid)
+    gn = group_numbers(labels, SWIFT_NULL_GROUP if swift else NULL_GROUP)
     if len(gn) != sum(counts):
         raise ValueError(f"{len(gn)} labels for {sum(counts)} particles in snapshot {snapid}")
     edges = np.concatenate([[0], np.cumsum(counts)])
+    name = "FOFGroupIDs" if swift else "GroupNumber"
 
     def one(i):
         with h5py.File(files[i], "r+") as h:
             g = h["PartType1"]
-            if "GroupNumber" in g:
-                del g["GroupNumber"]
-            g.create_dataset("GroupNumber", data=gn[edges[i]:edges[i + 1]])
+            if name in g:
+                del g[name]
+            d = g.create_dataset(name, data=gn[edges[i]:edges[i + 1]])
+            if swift:
+                _swift_aexp(d, 0.0)
 
     with ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
         for fut in [ex.submit(one, i) for i in range(len(files))]:
@@ -263,42 +407,129 @@ def add_labels(out, snapid, labels, threads=4):
 
 
 def has_labels(out, snapid):
-    """True if every file of the snapshot already has a GroupNumber column."""
+    """True if every file of the snapshot already has a FOF column (either layout)."""
     import h5py
     try:
         for f in _snapshot_files(out, snapid):
             with h5py.File(f, "r") as h:
-                if "GroupNumber" not in h["PartType1"]:
+                g = h["PartType1"]
+                if "GroupNumber" not in g and "FOFGroupIDs" not in g:
                     return False
         return True
     except (FileNotFoundError, OSError, KeyError):
         return False
 
 
+def is_swift(out, snapid):
+    """True if the snapshot is (already) in the swiftsim layout: complete, i.e. migrated or written
+    as swiftsim, every file carrying Velocities, Masses and the FOF null-id parameter."""
+    import h5py
+    try:
+        for f in _snapshot_files(out, snapid):
+            with h5py.File(f, "r") as h:
+                g = h["PartType1"]
+                if ("Velocities" not in g or "Masses" not in g or "GroupNumber" in g
+                        or "FOF:group_id_default" not in h.get("Parameters", {}).attrs):
+                    return False
+        return True
+    except (FileNotFoundError, OSError, KeyError):
+        return False
+
+
+def migrate_to_swift(out, snapid, epoch_hdr, threads=4):
+    """Convert one apostle-layout snapshot written by this script to the swiftsim layout IN PLACE
+    (see module doc). Every step is idempotent: a killed migration is rerun from the start. The
+    -1 -> SWIFT_NULL_GROUP rewrite is done on the existing int32 dataset (same size, no dead space)
+    BEFORE the rename, and the mapping is idempotent, so a kill between the two is harmless.
+    Returns the number of particles."""
+    import h5py
+    files = _snapshot_files(out, snapid)
+    counts = []
+    for f in files:
+        with h5py.File(f, "r") as h:
+            counts.append(int(h["PartType1/ParticleIDs"].shape[0]))
+    n_total = sum(counts)
+    mass = float(epoch_hdr["ParticleMassHMsun"]) / MASS_UNIT_HMSUN
+
+    def one(i):
+        with h5py.File(files[i], "r+") as h:
+            g = h["PartType1"]
+            if "Velocity" in g:
+                g.move("Velocity", "Velocities")
+            # stored values are v_peculiar / sqrt(a) (apostle convention): declare, don't rewrite
+            if "a-scale exponent" not in g["Velocities"].attrs:
+                _swift_aexp(g["Velocities"], 0.5)
+            if "GroupNumber" in g:
+                d = g["GroupNumber"]
+                for s0 in range(0, d.shape[0], SUBCHUNK):
+                    s1 = min(s0 + SUBCHUNK, d.shape[0])
+                    v = d[s0:s1]
+                    neg = v < 0
+                    if neg.any():
+                        v[neg] = SWIFT_NULL_GROUP
+                        d[s0:s1] = v
+                g.move("GroupNumber", "FOFGroupIDs")
+            if "FOFGroupIDs" in g:
+                _swift_aexp(g["FOFGroupIDs"], 0.0)
+            _swift_aexp(g["Coordinates"], 1.0)
+            _swift_aexp(g["ParticleIDs"], 0.0)
+            if "Masses" not in g:
+                create_swift_masses(g, counts[i], mass)
+            write_swift_metadata(h, len(files), counts[i], n_total, epoch_hdr)
+
+    with ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
+        for fut in [ex.submit(one, i) for i in range(len(files))]:
+            fut.result()
+    return n_total
+
+
 # ----------------------------------------------------------------------------------------
 # driver
 # ----------------------------------------------------------------------------------------
-def write_config(out, hdr, n_epochs, min_part=20):
-    """hbt.conf. The apostle reader takes units and softening from here, not from the files.
+def subcat_dir(out, fmt):
+    """HBT's output directory for a format. Separate per format so a new run never mixes its
+    snapshot directories with an older catalogue (e.g. the broken apostle one in OUT/subcat)."""
+    return Path(out) / f"subcat_{fmt}"
+
+
+def write_config(out, hdr, epochs, fmt="swiftsim", min_part=20):
+    """hbt.conf (+ snapshotlist.txt for swiftsim). `epochs`: every epoch name, in snapshot-id order.
+
+    apostle: units and softening come from here, not from the files.
+    swiftsim: units, box and softening are read from each snapshot and OVERRIDE anything here
+    (swiftsim_io.cpp:665-688); the compulsory BoxSize/Softening* lines are still required by the
+    parser and are written consistently. ParticlesSplit 0: the swiftsim default (1) expects
+    hydro particle-split tables. The snapshot names come from SubhaloPath/snapshotlist.txt
+    (config_parser.cpp:219-243) because the reader's default naming is 4-digit (snap_0099).
     Abacus softening is proper (`ProperSoftening`) up to a comoving cap (`SofteningMax`), which is
     HBT's SofteningHalo (comoving) with MaxPhysicalSofteningHalo (physical)."""
     out = Path(out)
-    soft = float(hdr.get("SofteningLength", 0.0))
-    if int(hdr.get("ProperSoftening", 0)) and "SofteningMax" in hdr:
-        soft_comoving, soft_physical = float(hdr["SofteningMax"]), soft
-    else:
-        soft_comoving, soft_physical = soft, -1
-    (out / "hbt.conf").write_text(f"""# HBT-HERONS configuration for {out.name} (written by abacus_to_hbt.py)
+    soft_comoving, soft_physical = softenings(hdr)
+    sub = subcat_dir(out, fmt)
+    sub.mkdir(parents=True, exist_ok=True)
+    common = f"""# HBT-HERONS configuration for {out.name} (written by abacus_to_hbt.py, --format {fmt})
 [Compulsary Params]
 SnapshotPath {out}/snapshots
 HaloPath {out}/snapshots
-SubhaloPath {out}/subcat
+SubhaloPath {sub}
 SnapshotFileBase snap
-MaxSnapshotIndex {n_epochs - 1}
+MaxSnapshotIndex {len(epochs) - 1}
 BoxSize {float(hdr['BoxSize'])}
 SofteningHalo {soft_comoving}
 MaxPhysicalSofteningHalo {soft_physical}
-
+"""
+    if fmt == "swiftsim":
+        body = """
+[Reader]
+SnapshotFormat swiftsim
+GroupFileFormat swiftsim_particle_index
+ParticlesSplit 0
+"""
+        (sub / "snapshotlist.txt").write_text(
+            "".join(f"snapshot_{i:03d}/{snapshot_file_name(i, 0).rsplit('.', 2)[0]}\n"
+                    for i in range(len(epochs))))
+    else:
+        body = f"""
 [Reader]
 SnapshotFormat apostle
 GroupFileFormat apostle_particle_index
@@ -307,23 +538,28 @@ GroupFileFormat apostle_particle_index
 MassInMsunh {MASS_UNIT_HMSUN:g}
 LengthInMpch 1
 VelInKmS 1
-
+"""
+    (out / "hbt.conf").write_text(common + body + f"""
 MinNumPartOfSub {min_part}
 """)
 
 
-def _epoch_done(out, snapid, nfiles, with_labels):
+def _epoch_done(out, snapid, nfiles, with_labels, fmt):
     last = snapshot_dir(out, snapid) / snapshot_file_name(snapid, nfiles - 1)
-    return last.exists() and (has_labels(out, snapid) or not with_labels)
+    return (last.exists() and (has_labels(out, snapid) or not with_labels)
+            and (is_swift(out, snapid) or fmt != "swiftsim"))
 
 
 def process_epoch(job):
     """One epoch end to end (runs in a worker process). Returns a summary dict."""
     t0 = time.time()
-    sim, out, epoch, snapid, labels_dir, nfiles, threads, check, blosc_threads, add_only = job
+    sim, out, epoch, snapid, labels_dir, nfiles, threads, check, blosc_threads, mode, fmt = job
     faulthandler.enable()          # a hard crash (segfault) prints the Python stack to stderr
     try:
-        if add_only:
+        if mode == "migrate":
+            n = migrate_to_swift(out, snapid, read_header(epoch_files(sim, epoch)[0]), threads)
+            return dict(epoch=epoch, id=snapid, ok=True, n=n, t_read=0.0, t_total=time.time() - t0)
+        if mode == "add_labels":
             labels = np.asarray(np.load(Path(labels_dir) / f"labels_{epoch}.npy", mmap_mode="r"))
             n = add_labels(out, snapid, labels, threads)
             return dict(epoch=epoch, id=snapid, ok=True, n=n, t_read=0.0, t_total=time.time() - t0)
@@ -340,7 +576,7 @@ def process_epoch(job):
         labels = None
         if labels_dir:
             labels = np.asarray(np.load(Path(labels_dir) / f"labels_{epoch}.npy", mmap_mode="r"))
-        write_snapshot(out, snapid, pos, vel, ids, hdr, nfiles, labels, threads)
+        write_snapshot(out, snapid, pos, vel, ids, hdr, nfiles, labels, threads, fmt)
         return dict(epoch=epoch, id=snapid, ok=True, n=len(ids), t_read=t1 - t0, t_total=time.time() - t0,
                     peak_gb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20)
     except Exception:
@@ -431,6 +667,12 @@ def main(argv=None):
     ap.add_argument("--add-labels", action="store_true",
                     help="only append the GroupNumber column (from --labels-dir) to snapshots already "
                          "written by this script; does not read the Abacus particle files")
+    ap.add_argument("--format", default="swiftsim", choices=FORMATS,
+                    help="snapshot layout / HBT reader (default swiftsim; apostle is broken in HBT, "
+                         "see module doc)")
+    ap.add_argument("--migrate-to-swift", action="store_true",
+                    help="convert snapshots already written in the apostle layout to swiftsim IN PLACE "
+                         "(no Abacus particle read; idempotent)")
     ap.add_argument("--nfiles-out", type=int, default=8, help="output files per snapshot")
     ap.add_argument("--workers", type=int, default=0,
                     help="epochs converted concurrently (processes); 0 = from cores and RAM")
@@ -451,6 +693,9 @@ def main(argv=None):
             sys.exit(f"unknown epoch {e}; have {all_eps[0]} ... {all_eps[-1]}")
     if a.add_labels and not a.labels_dir:
         sys.exit("--add-labels needs --labels-dir")
+    if a.migrate_to_swift and (a.add_labels or a.format != "swiftsim"):
+        sys.exit("--migrate-to-swift is its own action (format swiftsim); not with --add-labels")
+    mode = "migrate" if a.migrate_to_swift else "add_labels" if a.add_labels else "convert"
     out = Path(a.out)
     sim_r, out_r = Path(a.sim).resolve(), out.resolve()
     for root in PROTECTED_ROOTS:
@@ -466,7 +711,12 @@ def main(argv=None):
     todo = []
     for e in wanted[a.rank::a.nranks]:
         snapid = all_eps.index(e)
-        done = has_labels(out, snapid) if a.add_labels else _epoch_done(out, snapid, a.nfiles_out, with_labels)
+        if mode == "migrate":
+            done = is_swift(out, snapid)
+        elif mode == "add_labels":
+            done = has_labels(out, snapid)
+        else:
+            done = _epoch_done(out, snapid, a.nfiles_out, with_labels, a.format)
         if a.skip_existing and done:
             log(f"skip {e} (id {snapid})")
         else:
@@ -474,17 +724,17 @@ def main(argv=None):
 
     hdr = read_header(epoch_files(a.sim, all_eps[0])[0])
     nworkers = a.workers or default_workers(len(todo), int(hdr["NP"]), with_labels)
-    log(f"{len(todo)} epochs to {'label' if a.add_labels else 'convert'} on {os.cpu_count()} cores with "
+    log(f"{len(todo)} epochs to {mode} ({a.format}) on {os.cpu_count()} cores with "
         f"{nworkers} worker processes x {a.threads} writer threads (NP={hdr['NP']})")
 
     failures = []
     if todo:
         jobs = [(a.sim, str(out), e, sid, a.labels_dir, a.nfiles_out, a.threads, a.check, a.blosc_threads,
-                 a.add_labels) for e, sid in todo]
+                 mode, a.format) for e, sid in todo]
         failures = run_pool(jobs, nworkers, a.mp_context)
 
     if a.rank == 0:
-        write_config(out, hdr, len(all_eps))
+        write_config(out, hdr, all_eps, a.format)
         with open(out / "snapshots.txt", "w") as f:
             for i, e in enumerate(all_eps):
                 f.write(f"{i} {e}\n")

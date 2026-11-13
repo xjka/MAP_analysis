@@ -3,3 +3,13 @@ notebooks/*
 
 __pycache__/
 .ipynb_checkpoints/
+
+# Symlinks into /flare scratch (Images -> saves/, llvm-nm -> the oneAPI toolchain).
+Images
+llvm-nm
+
+# Symlink to /flare holding PBS job logs and scan summaries: outputs, not source.
+analysis_data
+
+# Editor/manual backups.
+*.bak

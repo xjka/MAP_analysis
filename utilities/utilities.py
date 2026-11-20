@@ -530,11 +530,12 @@ def _count_heads_one_file(f, target_step):
     return len(tbl)
 
 
-def _read_histories_one_file(f, sel_local, target_step, n_back):
+def _read_histories_one_file(f, sel_local, target_step, n_back, minor_frac=None):
     """Dominant-branch histories of the target-epoch head nodes of one MapLog file (worker for
     ``read_maplog_histories``). ``sel_local`` indexes into the file's target-epoch heads (None = all)."""
     asdf.get_config().validate_on_read = False
-    tbl = read_asdf(f, load=['pos', 'vel', 'mult', 'control', 'timestep', 'node_type'])
+    cols = ['pos', 'vel', 'mult', 'control', 'timestep', 'node_type'] + (['mult_sec'] if minor_frac else [])
+    tbl = read_asdf(f, load=cols)
     ctrl = np.asarray(tbl['control'])
     N = len(ctrl)
     heads = np.flatnonzero(ctrl == 4 * int(target_step) + 3)
@@ -543,30 +544,54 @@ def _read_histories_one_file(f, sel_local, target_step, n_back):
     nt, ts = np.asarray(tbl['node_type']), np.asarray(tbl['timestep'])
     pos, vel, mult = np.asarray(tbl['pos']), np.asarray(tbl['vel']), np.asarray(tbl['mult'])
     step_to_z = np.asarray(tbl.meta['Step_to_Z'], dtype=np.float32)
+    # a Merger node is MINOR when the secondary brought < minor_frac of the merged MAP: mult_sec is the
+    # secondary's multiplicity and the Merger node's mult the merged total (tracers.cpp: MAP1->m() + MAP2->m()),
+    # the same test as group_finding's f_min.
+    if minor_frac:
+        msec = np.asarray(tbl['mult_sec']).astype(np.float64)
+        minor = (nt == 1) & (msec < minor_frac * np.maximum(mult.astype(np.float64), 1.0))
+    else:
+        minor = np.zeros(N, bool)
+    # LightCone nodes (node_type 2) record the SAME MAP crossing the light cone: they sit on its branch between
+    # timeslices and must be stepped over. (Before 2026-11-13 they ended the walk, which cut ~98% of z=0.2 histories
+    # down to the current epoch alone.)
+    lightcone = nt == 2
 
     H, K = len(heads), n_back + 1
     out = dict(pos=np.full((H, K, 3), np.nan, np.float32), vel=np.full((H, K, 3), np.nan, np.float32),
                mult=np.zeros((H, K), np.uint32), z=np.full((H, K), np.nan, np.float32),
-               kind=np.full((H, K), -1, np.int8))
-    # The dominant branch is the contiguous run from the head: epoch (timeslice) nodes of the single merged
-    # MAP, ending at the first Merger node (the last merger) or Formation node. Record that terminating node
-    # too (slot after the last epoch), then stop.
-    alive = np.ones(H, bool)
+               kind=np.full((H, K), -1, np.int8), n_minor=np.zeros(H, np.int16), n_lightcone=np.zeros(H, np.int16))
+    # The dominant branch is contiguous in the log: the PRIMARY child of a Merger node is the next row, and the
+    # secondary's subtree only follows after the whole primary subtree (group_finding.forest_from_nodes). So the
+    # walk steps row by row through the epoch (timeslice) nodes, steps OVER LightCone nodes and minor Merger
+    # nodes (and chains of them) without spending a slot, and ends at the first major Merger node or the Formation node, which is
+    # recorded as the final slot. Slots are spent only on recorded nodes, so n_back caps the number of epochs.
+    ptr = heads.astype(np.int64).copy()
+    alive = ptr < N
     for k in range(K):
-        idx = np.minimum(heads + k, N - 1)
-        take = alive & (heads + k < N)
-        i = idx[take]
-        out['pos'][take, k], out['vel'][take, k], out['mult'][take, k] = pos[i], vel[i], mult[i]
-        out['z'][take, k] = step_to_z[ts[i] - 1]
-        out['kind'][take, k] = nt[i]
-        alive = take & (nt[idx] == 3)
+        for _ in range(1024):                      # skip light-cone crossings and minor mergers (runs of them happen)
+            cur = np.minimum(ptr, N - 1)
+            hop_m, hop_l = alive & minor[cur], alive & lightcone[cur]
+            if not (hop_m.any() or hop_l.any()):
+                break
+            ptr[hop_m | hop_l] += 1
+            out['n_minor'][hop_m] += 1
+            out['n_lightcone'][hop_l] += 1
+            alive &= ptr < N
+        i = ptr[alive]
+        out['pos'][alive, k], out['vel'][alive, k], out['mult'][alive, k] = pos[i], vel[i], mult[i]
+        out['z'][alive, k] = step_to_z[ts[i] - 1]
+        out['kind'][alive, k] = nt[i]
+        alive = alive & (nt[np.minimum(ptr, N - 1)] == 3)
+        ptr += 1
+        alive &= ptr < N
     out['truncated'] = alive        # still on epoch nodes after n_back slots: the run was cut off
     out['header'] = tbl.meta
     return out
 
 
-def read_maplog_histories(mdir, target_step, select=None, n_back=16, nworkers=12, files=None):
-    """Dominant-branch histories, back to the last merger, of the MAPs at one timeslice.
+def read_maplog_histories(mdir, target_step, select=None, n_back=16, nworkers=12, files=None, minor_frac=None):
+    """Dominant-branch histories, back to the last (major) merger, of the MAPs at one timeslice.
 
     For each timeslice head node at ``target_step`` (``control == 4*target_step + 3``), follow the
     dominant branch forward through the log -- the contiguous run of earlier TimeSlice nodes of the same
@@ -574,6 +599,12 @@ def read_maplog_histories(mdir, target_step, select=None, n_back=16, nworkers=12
     node, which is recorded as the final slot. Epochs before that merger belong to a progenitor whose
     identity can swap between runs, so they are not followed. At most ``n_back`` slots after the head are
     kept.
+
+    ``minor_frac``: if set, Merger nodes whose secondary brought less than this fraction of the merged MAP
+    (``mult_sec / mult`` of the Merger node) are MINOR and are walked through along the primary instead of
+    ending the walk; they take no slot, so ``n_back`` still caps the number of epochs, and ``n_minor`` (H,)
+    counts the minor mergers crossed. None/0 (default) stops at every merger. LightCone nodes are always
+    stepped over (``n_lightcone`` counts them): they record the same MAP crossing the light cone.
 
     Heads come back in the same order as ``read_maplog_dir`` returns the rows with
     ``control == 4*target_step + 3`` (file order, then row order), so index ``i`` here is index ``i`` of
@@ -605,11 +636,11 @@ def read_maplog_histories(mdir, target_step, select=None, n_back=16, nworkers=12
                 raise ValueError("select has length {} but there are {} heads at step {}".format(
                     len(select), off[-1], target_step))
             sels = [sel_idx[(sel_idx >= off[i]) & (sel_idx < off[i + 1])] - off[i] for i in range(len(files))]
-        results = list(ex.map(partial(_read_histories_one_file, target_step=target_step, n_back=n_back),
-                              files, sels))
+        results = list(ex.map(partial(_read_histories_one_file, target_step=target_step, n_back=n_back,
+                                      minor_frac=minor_frac), files, sels))
 
     hist = {key: np.concatenate([r[key] for r in results], axis=0)
-            for key in ('pos', 'vel', 'mult', 'z', 'kind', 'truncated')}
+            for key in ('pos', 'vel', 'mult', 'z', 'kind', 'truncated', 'n_minor', 'n_lightcone')}
     hist['header'] = results[0]['header']
     hist['select_idx'] = sel_idx
 

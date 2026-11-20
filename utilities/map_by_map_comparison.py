@@ -7,19 +7,22 @@ Typical use from a notebook::
     res  = mbm.match(ctx, mult_thresh=[5e3, 5e2])                              # fast: re-run with other parameters
     figs = mbm.plot_results(ctx, res)
 
-Matching has two stages.
+Matching:
 
 1. Trajectory tiers, largest MAPs first (large MAPs must have a counterpart, and matching them first removes the many
    small MAPs around them from the later, harder matching). Tier k takes the still-unmatched MAPs with multiplicity >=
    ``mult_thresh[k]`` (a final tier takes every remaining MAP). Distance = RMS over the last ``n_lookback`` epochs
-   (current epoch included; the dominant branch back to the last merger) of the position separation. Pairs closer than
-   ``d_pass1`` are linked, connected components are formed, and, by default, only the 1x1 components are matches (``tier_rule``).
-2. Then an ellipse walk over the same tiers (``mult_thresh_ellipse``), again largest first and again accepting only 1x1
-   components. The ellipse distance is meant to separate MAPs that are legitimately close and small: trajectory
-   position, trajectory velocity and log10-multiplicity differences and the Lagrangian PID separation, each in units of
-   the scatter of the trajectory matches (``var_from``). Finally (``final_mutual``) one ellipse sweep over everything
-   left accepts mutually-best pairs, the only place merely-mutually-best pairs are taken. ``trajectory_walks > 1``
-   repeats the trajectory walk before the ellipse walk.
+   (current epoch included; the dominant branch back to the last MAJOR merger -- minor mergers, secondary < ``minor_frac``
+   of the merged MAP, are walked through along the primary) of the position separation. The distance scales with MAP
+   size (default ``d_pass1='size'``): at EVERY common epoch the separation is divided by the halo radius of the LARGER of
+   the two MAPs at that epoch (``group_finding.halo_radius`` of its multiplicity then: R_200m of ``mass_factor`` x mult
+   particles, 4.5 x mult by default, as in the group finder), and the RMS of that over the epochs is the distance. A
+   pair links when it is <= ``link_scale``, and competing candidates are ranked by it, so the winner of that size-scaled
+   comparison is the match. Connected components are formed and, by default, only the 1x1
+   components are matches (``tier_rule``; 'mutual' takes mutually-best pairs in the normalized distance).
+   A numeric ``d_pass1`` restores the old fixed link distance [kpc/h].
+2. ``trajectory_walks > 1`` repeats the walk over the tiers on what is still unmatched, with the link cut grown by
+   ``walk_growth`` each time, so later walks reach further for the pairs a tighter cut left.
 """
 import warnings
 
@@ -33,17 +36,19 @@ from scipy.sparse.csgraph import connected_components
 from astropy import units as u
 
 from utilities import read_maplog_histories, map_step_for_redshift, get_xi
+from group_finding import halo_radius
 
-OUTCOME_NAMES = ['matched, trajectory walk', 'matched, ellipse walk', 'unmatched (has candidates)',
-                 'isolated (no candidate within D_ellipse)']
+OUTCOME_NAMES = ['matched', 'unmatched (had a linked candidate)', 'isolated (no candidate within the link cut)']
 
 
 # ----------------------------------------------------------------------------------------------------------------
 # setup: everything that is expensive to build or read and does not depend on the matching parameters
 # ----------------------------------------------------------------------------------------------------------------
-def prepare(maplog, maplog2, sim, sim2, z_cmp=0.2, n_lookback=8, nworkers=16, verbose=True):
-    """Select the MAPs of both runs at the timeslice nearest ``z_cmp``, read their histories (``n_lookback`` epochs
-    back, dominant branch to the last merger) and print the MAP counts. ``maplog``/``maplog2`` come from
+def prepare(maplog, maplog2, sim, sim2, z_cmp=0.2, n_lookback=8, minor_frac=0.1, nworkers=16, verbose=True):
+    """Select the MAPs of both runs at the timeslice nearest ``z_cmp``, read their histories (at most ``n_lookback``
+    epochs back, current excluded; dominant branch to the last MAJOR merger, walking through minor mergers whose
+    secondary brought < ``minor_frac`` of the merged MAP; ``minor_frac=None`` stops at every merger) and print the MAP
+    counts. ``maplog``/``maplog2`` come from
     ``read_maplog_dir(..., compute_pids=True)``; ``sim``/``sim2`` are the run directories. Returns a context dict
     to pass to ``match`` and ``plot_results``."""
     mult_min = maplog['header'].get('Map_MinMultiplicity', 20)      # no MAP can have fewer particles than this
@@ -76,36 +81,42 @@ def prepare(maplog, maplog2, sim, sim2, z_cmp=0.2, n_lookback=8, nworkers=16, ve
     # histories; rows are aligned with LA/LB
     H = []
     for X in (LA, LB):
-        h = read_maplog_histories(X['sdir'], X['step'], select=X.pop('sel'), n_back=n_lookback, nworkers=nworkers)
+        h = read_maplog_histories(X['sdir'], X['step'], select=X.pop('sel'), n_back=n_lookback, nworkers=nworkers,
+                                  minor_frac=minor_frac)
         assert len(h['kind']) == len(X['mult'])
         assert np.array_equal(h['pos'][:, 0].astype(np.float64), X['pos']), f"{X['tag']}: history rows not aligned"
         h = dict(pos=h['pos'], vel=h['vel'], mult=h['mult'], epoch=h['epoch'], kind=h['kind'],
-                 truncated=h['truncated'])
+                 truncated=h['truncated'], n_minor=h['n_minor'])
         H.append(h)
         if verbose:
             nep = (h['kind'] == 3).sum(1)
-            print(f"{X['tag']}: epochs since last merger (incl. current): p10/50/90 = "
-                  f"{np.percentile(nep, [10, 50, 90]).tolist()}; cut off at n_lookback: {h['truncated'].mean():.1%}")
+            print(f"{X['tag']}: epochs since last {'major ' if minor_frac else ''}merger (incl. current, capped at "
+                  f"{n_lookback + 1}): p10/50/90 = {np.percentile(nep, [10, 50, 90]).tolist()}; cut off at n_lookback: "
+                  f"{h['truncated'].mean():.1%}" + (f"; walked through >=1 minor merger: {(h['n_minor'] > 0).mean():.1%}"
+                                                   if minor_frac else ""))
 
     pA = (LA['pos'] + L / 2) % L;  pA[pA >= L] = 0.                 # KD-tree coordinates in [0, L)
     pB = (LB['pos'] + L / 2) % L;  pB[pB >= L] = 0.
     ippd = int(round(float(maplog['header']['NP']) ** (1 / 3)))
-    pidc = lambda h: np.stack([h & 0xFFFF, (h >> 16) & 0xFFFF, (h >> 32) & 0xFFFF], axis=1)   # p0 + p1<<16 + p2<<32
-    return dict(L=L, cpd=int(maplog['header'].get('CPD', 0)), mult_min=mult_min, z_cmp=z_cmp, n_lookback=n_lookback, NA=NA, NB=NB, LA=LA, LB=LB,
-                HA=H[0], HB=H[1], pA=pA, pB=pB, ippd=ippd, pcA=pidc(LA['pid']), pcB=pidc(LB['pid']))
+    return dict(L=L, cpd=int(maplog['header'].get('CPD', 0)), mult_min=mult_min, z_cmp=z_cmp, n_lookback=n_lookback,
+                minor_frac=minor_frac, NP=float(maplog['header']['NP']), NA=NA, NB=NB, LA=LA, LB=LB,
+                HA=H[0], HB=H[1], pA=pA, pB=pB, ippd=ippd)
 
 
 # ----------------------------------------------------------------------------------------------------------------
 # building blocks
 # ----------------------------------------------------------------------------------------------------------------
-def traj_features(ctx, I, J, chunk=400_000):
+def traj_features(ctx, I, J, chunk=400_000, mass_factor=4.5, so_delta=200.):
     """Trajectory distances between old MAPs ``I`` and fast-directs MAPs ``J`` (index arrays, one entry per pair),
     over the epochs (same MapLogRedshifts index, current epoch included) at which both have a history node.
-    Returns n_common, RMS |dx| [kpc/h, periodic], RMS |dv| [km/s] and RMS dlog10(mult) [dex] over those epochs
-    (NaN where there is no common epoch)."""
+    Returns n_common, RMS |dx| [kpc/h, periodic], RMS |dv| [km/s], RMS dlog10(mult) [dex] and RMS |dx| / R_pair(t)
+    over those epochs (NaN where there is no common epoch). R_pair(t) is the halo radius (``group_finding.halo_radius``,
+    ``mass_factor`` x mult particles) of the larger of the two MAPs AT THAT EPOCH, so each epoch's separation is
+    measured in units of the pair's size then."""
     HA, HB, L = ctx['HA'], ctx['HB'], ctx['L']
+    hdr = dict(NP=ctx.get('NP', ctx['ippd'] ** 3), BoxSize=L)
     n = np.zeros(len(I), np.int16)
-    fx, fv, fm = (np.full(len(I), np.nan, np.float32) for _ in range(3))
+    fx, fv, fm, fn = (np.full(len(I), np.nan, np.float32) for _ in range(4))
     for s0 in range(0, len(I), chunk):
         sl = slice(s0, s0 + chunk)
         i, j = I[sl], J[sl]
@@ -117,11 +128,14 @@ def traj_features(ctx, I, J, chunk=400_000):
         dx2 = np.where(ok, (dxx**2).sum(2) * 1e6, np.nan)                                  # (kpc/h)^2
         dv2 = np.where(ok, ((HA['vel'][i] - HB['vel'][j])**2).sum(2), np.nan)              # (km/s)^2
         dm2 = np.where(ok, np.log10(np.where(ok, mA, 1.) / np.where(ok, mB, 1.))**2, np.nan)
+        rp = 1e3 * halo_radius(np.maximum(mA, mB).astype(np.float64), 0., hdr, mass_factor=mass_factor,
+                               so_delta=so_delta)                                      # kpc/h, per epoch
+        dn2 = np.where(ok, dx2 / np.where(ok, rp, 1.)**2, np.nan)
         n[sl] = ok.sum(1)
         with warnings.catch_warnings():
             warnings.simplefilter('ignore', RuntimeWarning)       # all-NaN rows (no common epoch) -> NaN
-            fx[sl], fv[sl], fm[sl] = (np.sqrt(np.nanmean(q, axis=1)) for q in (dx2, dv2, dm2))
-    return n, fx, fv, fm
+            fx[sl], fv[sl], fm[sl], fn[sl] = (np.sqrt(np.nanmean(q, axis=1)) for q in (dx2, dv2, dm2, dn2))
+    return n, fx, fv, fm, fn
 
 
 def mutual_best(I, J, d, nA, nB):
@@ -141,12 +155,6 @@ def mutual_best(I, J, d, nA, nB):
         tie_ = np.zeros(n, bool);  tie_[a_s[first][has2]] = d_s[nxt[has2]] <= d_s[first][has2]
         best.append(bst);  tie.append(tie_)
     return (best[0][I] == J) & (best[1][J] == I) & ~tie[0][I] & ~tie[1][J]
-
-
-def pid_separation(ctx, I, J):
-    """Periodic infinity-norm Lagrangian separation (lattice cells) between the PIDs of old MAPs I and new MAPs J."""
-    a, b, ippd = ctx['pcA'][I], ctx['pcB'][J], ctx['ippd']
-    return np.minimum(np.abs(a - b), ippd - np.abs(a - b)).max(axis=1)
 
 
 def _candidates(ctx, eA, eB, radius):
@@ -203,6 +211,38 @@ def _print_tier_table(infos, cutname, max_rows=20):
 # ----------------------------------------------------------------------------------------------------------------
 # the matching
 # ----------------------------------------------------------------------------------------------------------------
+def _candidates_sized(ctx, eA, eB, rA, rB):
+    """Cross-run pairs (old index, fast-directs index) among ``eA`` / ``eB`` whose current separation is within the
+    LARGER of the two MAPs' own search radii ``rA`` / ``rB`` [Mpc/h, aligned with eA / eB]. Each side queries the other
+    side's tree with its own radius and the union is taken, so one large MAP does not inflate the search radius of
+    every small MAP in its tier."""
+    L = ctx['L']
+    tA = cKDTree(ctx['pA'][eA], leafsize=32, boxsize=L)
+    tB = cKDTree(ctx['pB'][eB], leafsize=32, boxsize=L)
+    pairs = []
+    for tq, tt, xq, rq, swap in ((tB, tA, ctx['pA'][eA], rA, False), (tA, tB, ctx['pB'][eB], rB, True)):
+        if len(xq) == 0 or tq.n == 0:
+            continue
+        hits = tq.query_ball_point(xq, rq, workers=-1, return_sorted=False)
+        cnt = np.fromiter((len(h) for h in hits), np.int64, len(hits))
+        q = np.repeat(np.arange(len(hits)), cnt)
+        o = np.fromiter((x for h in hits for x in h), np.int64, int(cnt.sum()))
+        pairs.append((o, q) if swap else (q, o))
+    if not pairs:
+        return np.zeros(0, np.int64), np.zeros(0, np.int64)
+    ia = np.concatenate([a for a, _ in pairs]); jb = np.concatenate([b for _, b in pairs])
+    key = np.unique(ia.astype(np.int64) * len(eB) + jb)
+    return eA[key // len(eB)], eB[key % len(eB)]
+
+
+def map_radius(ctx, which, mass_factor=4.5, so_delta=200.):
+    """Halo radius [kpc/h] of every MAP of run ``which`` ('A' old / 'B' fast-directs) at the comparison epoch, from its
+    current multiplicity: ``group_finding.halo_radius`` (R_so_delta,mean of mass_factor x mult particles)."""
+    X = ctx['L' + which]
+    hdr = dict(NP=ctx.get('NP', ctx['ippd'] ** 3), BoxSize=ctx['L'])
+    return 1e3 * halo_radius(X['mult'], X['z'], hdr, mass_factor=mass_factor, so_delta=so_delta)
+
+
 def _accept(I, J, d, NA, NB, rule):
     """Pairs accepted from the linked pairs (I, J) at distances d: '1x1' = each MAP's only candidate (a 1x1
     component); 'mutual' = mutually-best pairs (see ``mutual_best``)."""
@@ -226,225 +266,152 @@ def auto_mult_thresh(ctx, n_bins=20, n_per_bin=1000):
     return thr[thr > ctx['mult_min']]
 
 
-def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1=None, n_min_common=2, trajectory_walks=1, ellipse_walks=1, tier_rule='1x1',
-          var_from='first', n_min_sigma=100, D_ellipse=4., mult_thresh_ellipse=None, n_min_common_ellipse=1,
-          r_cand_ellipse=0.5, ellipse_rule='1x1', final_mutual=True, final_bin=None, verbose=True):
-    """Trajectory walk(s) over the multiplicity tiers, then an ellipse walk over the tiers (see the module docstring).
+def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link_scale=1.0, walk_growth=1.5,
+          n_min_common=2, trajectory_walks=1, tier_rule='1x1', final_bin=None, mass_factor=4.5, so_delta=200.,
+          verbose=True):
+    """Trajectory walk(s) over the multiplicity tiers (see the module docstring).
 
     Tier k of a walk takes the still-unmatched MAPs with multiplicity >= the k-th threshold (a final tier takes every
     remaining MAP); matched MAPs leave the pool, so a MAP that was contested in an early tier can become a clean 1x1
     pair later.
 
-    mult_thresh   : tier thresholds, largest first, for the trajectory walk. Default None: computed by
-                    ``auto_mult_thresh(ctx, n_bins, n_per_bin)`` -- ``n_bins - 1`` bins of ~``n_per_bin`` MAPs per run
-                    from the top down, plus the final all-remaining bin (more bins make that last bin smaller).
-    d_pass1       : trajectory link/accept distance, RMS position separation [kpc/h]; a scalar or one value per tier
-                    (one more than the number of thresholds, the last being the all-remaining tier). Large MAPs have
-                    larger offsets between the runs, so the early tiers need a larger value. Default None: falls
-                    geometrically from 180 (largest MAPs) to 50 (final tier) kpc/h, a first guess to tune.
-    n_min_common  : the trajectory walk needs at least this many common epochs (current epoch included)
-    trajectory_walks : how many times the whole trajectory walk is repeated before the ellipse walk
-    ellipse_walks : how many times the ellipse walk over the tiers is repeated; 0 turns it off (``final_mutual`` is a
-                    separate sweep and still runs unless set False). With no ellipse stage at all no MAP is tested for
-                    candidates, so unmatched MAPs are all outcome 2 (none 'isolated').
-    tier_rule     : '1x1' (default) accepts only 1x1 components in the trajectory tiers, 'mutual' mutually-best pairs
-    n_bins        : number of tiers for the default thresholds; ``np.inf`` iterates in ``n_per_bin`` chunks until all
-                    MAPs have been processed in the trajectory walk. The number of loops (tiers) is printed and
-                    returned as ``n_loops``, and ``var_from`` is then overridden to the last tier.
-    var_from      : which first-walk tier's matches set the ellipse variances: 'first' (tier 0, the largest MAPs),
-                    'all' (every tier pooled) or a tier index. A choice with fewer than n_min_sigma matches falls
-                    back to 'all'.
-    D_ellipse     : ellipse distance cut (a typical matched pair has D ~ 2); scalar or one value per ellipse tier
-    mult_thresh_ellipse : tier thresholds of the ellipse walk (default: the same as mult_thresh)
-    n_min_common_ellipse, r_cand_ellipse : common-epoch minimum and current-position candidate radius [Mpc/h]
-    ellipse_rule  : '1x1' (default) or 'mutual', for the ellipse tiers
+    mult_thresh   : tier thresholds, largest first. Default None: computed by ``auto_mult_thresh(ctx, n_bins,
+                    n_per_bin)`` -- ``n_bins - 1`` bins of ~``n_per_bin`` MAPs per run from the top down, plus the final
+                    all-remaining bin (more bins make that last bin smaller). ``n_bins=np.inf`` chunks in ``n_per_bin``
+                    steps until every MAP is in a bin; the number of loops (tiers) is returned as ``n_loops``.
+    d_pass1       : 'size' (default): the distance scales with MAP size. At each common epoch the separation is
+                    divided by R_pair(t), the halo radius (R_so_delta,mean of ``mass_factor`` x mult particles) of
+                    the LARGER of the two MAPs at that epoch; the RMS over the epochs is the distance. A pair links
+                    when it is <= the link cut, and the tier rule ranks candidates by it, so the winner of that
+                    comparison is the match. Otherwise a fixed RMS separation [kpc/h]: a scalar or one value per tier
+                    (one more than the number of thresholds), or None for the old geometric 180 -> 50 kpc/h.
+    link_scale    : 'size' mode: the link cut on the RMS of |dx(t)| / R_pair(t) in the FIRST walk; scalar or one value
+                    per tier
+    walk_growth   : the link cut (link_scale, or d_pass1 in fixed mode) of walk w is the first walk's x
+                    ``walk_growth**w``, so each repeat of the walk reaches further for what the tighter cut left
+    trajectory_walks : how many times the whole walk over the tiers is run
+    mass_factor, so_delta : 'size' mode only: the halo-radius model (4.5 and 200, as in the group finder)
+    n_min_common  : a pair needs at least this many common epochs (current epoch included)
+    tier_rule     : '1x1' (default) accepts only 1x1 components, 'mutual' mutually-best pairs
     final_bin     : dict of settings for the final all-remaining bin only, which is huge and mostly small MAPs and so
-                    may need different treatment. Keys (all optional, default the general value): 'd_pass1',
-                    'n_min_common', 'tier_rule' (trajectory walk); 'D_ellipse', 'n_min_common_ellipse',
-                    'ellipse_rule' (ellipse walk); 'skip_trajectory' / 'skip_ellipse' (True skips that stage's
-                    final bin, e.g. leave the catch-all bin to the ellipse walk alone).
-    final_mutual  : after the ellipse tiers, one more ellipse sweep over everything left that accepts mutually-best
-                    pairs (the only place merely-mutually-best pairs are accepted, unless a rule above says so)
+                    may need different treatment. Keys (all optional, default the general value): 'd_pass1'
+                    (fixed mode) / 'link_scale' (size mode; first-walk value, grown like the rest), 'n_min_common',
+                    'tier_rule', 'skip' (True skips the final bin).
 
-    Returns a dict: ``outA``/``outB`` per-MAP outcome (indices into OUTCOME_NAMES), ``tier_A``/``tier_B`` the id of the
-    stage-tier in which each MAP was matched (-1 if unmatched; names in ``tier_labels``), the matched pairs ``mp_ia``,
-    ``mp_ib``, ``mp_pass`` (0 = trajectory, 1 = ellipse), ``mp_tier`` and their residuals (fast-directs - old at the
-    current epoch) ``mp_dx``, ``mp_dv``, ``mp_dmf``, plus ``tiers`` (per-tier summaries), ``var`` (the ellipse
-    variances) and the parameters."""
-    NA, NB, L, nl = ctx['NA'], ctx['NB'], ctx['L'], ctx['n_lookback']
-    LA, LB = ctx['LA'], ctx['LB']
+    Returns a dict: ``outA``/``outB`` per-MAP outcome (indices into OUTCOME_NAMES; 'isolated' = no candidate passed
+    the link cut in any walk or tier), ``walk_A``/``walk_B`` and ``tier_A``/``tier_B`` the walk and the walk-tier id in
+    which each MAP was matched (-1 if unmatched; tier names in ``tier_labels``), the matched pairs ``mp_ia``,
+    ``mp_ib``, ``mp_walk``, ``mp_tier``, the pairs' trajectory distance ``mp_dist`` (R_pair units or kpc/h) and their
+    residuals (fast-directs - old at the current epoch) ``mp_dx``, ``mp_dv``, ``mp_dmf``, plus ``tiers`` (per-tier
+    summaries) and the parameters."""
+    NA, NB, nl = ctx['NA'], ctx['NB'], ctx['n_lookback']
+    LA, LB, L = ctx['LA'], ctx['LB'], ctx['L']
+    nmA, nmB = ctx.get('names', ('old', 'fast-directs'))     # run names, for the printout only
     if mult_thresh is None:
         mult_thresh = auto_mult_thresh(ctx, n_bins, n_per_bin)
     thr = list(mult_thresh) + [ctx['mult_min']]
-    if np.isinf(n_bins):
-        var_from = len(thr) - 1                        # the last bin
-        if verbose:
-            print(f"n_bins = inf: {len(thr)} loops of ~{n_per_bin} MAPs per run; ellipse variances from the last bin")
-    thr_e = (list(mult_thresh) if mult_thresh_ellipse is None else list(mult_thresh_ellipse)) + [ctx['mult_min']]
-    nt, nte = len(thr), len(thr_e)
+    nt = len(thr)
+    sized = isinstance(d_pass1, str)
+    if sized and d_pass1 != 'size':
+        raise ValueError("d_pass1 must be 'size', None or a distance in kpc/h")
     if d_pass1 is None:
         d_pass1 = np.geomspace(180., 50., nt)
+    fb = dict(final_bin or {})
+    unknown = set(fb) - {'d_pass1', 'link_scale', 'n_min_common', 'tier_rule', 'skip'}
+    if unknown:
+        raise ValueError(f"unknown final_bin keys {sorted(unknown)} (the ellipse walk was removed)")
+    d1s = _per_tier(link_scale if sized else d_pass1, nt)
+    if (fb_key := 'link_scale' if sized else 'd_pass1') in fb:
+        d1s[-1] = fb[fb_key]
+    if sized:
+        RA = map_radius(ctx, 'A', mass_factor, so_delta)
+        RB = map_radius(ctx, 'B', mass_factor, so_delta)
     if verbose:
+        if np.isinf(n_bins):
+            print(f"n_bins = inf: {nt} loops of ~{n_per_bin} MAPs per run")
+        if sized:
+            print(f"size-scaled linking: R_pair = halo radius ({mass_factor:g} x mult, Delta={so_delta:g} mean) of the "
+                  f"larger MAP of a pair; R at mult {ctx['mult_min']:g} / 100 / 1e4 = "
+                  + " / ".join(f"{float(map_radius(dict(ctx, LA=dict(mult=np.array([m]), z=LA['z'])), 'A', mass_factor, so_delta)[0]):.0f}"
+                               for m in (ctx['mult_min'], 100, 1e4)) + " kpc/h")
         nA_last = np.sum((LA['mult'] < thr[-2]) if nt > 1 else (LA['mult'] > 0))
         nB_last = np.sum((LB['mult'] < thr[-2]) if nt > 1 else (LB['mult'] > 0))
         print(f"{nt - 1} multiplicity thresholds {thr[0]:g} ... {thr[-2] if nt > 1 else '-'}; the final all-remaining "
-              f"bin (mult < {thr[-2] if nt > 1 else '-'}) holds {nA_last} old / {nB_last} fast-directs MAPs "
+              f"bin (mult < {thr[-2] if nt > 1 else '-'}) holds {nA_last} {nmA} / {nB_last} {nmB} objects "
               f"({nA_last / NA:.1%} / {nB_last / NB:.1%})")
-    d1s, D2s = _per_tier(d_pass1, nt), _per_tier(D_ellipse, nte)
-    fb = dict(final_bin or {})
-    def rule_str(rule, key, skip):
-        # the rule as used, including a different rule for the final all-remaining bin (final_bin) and whether it is skipped
-        out = repr(rule)
-        if skip:
-            return out + ', final bin skipped'
-        if fb.get(key, rule) != rule:
-            out += f", final bin {fb[key]!r}"
-        return out
-    if 'd_pass1' in fb:
-        d1s[-1] = fb['d_pass1']
-    if 'D_ellipse' in fb:
-        D2s[-1] = fb['D_ellipse']
+        if trajectory_walks > 1:
+            print(f"{trajectory_walks} walks, link cut x {walk_growth:g} per walk (x {walk_growth ** (trajectory_walks - 1):.3g} "
+                  f"in the last)")
     matchedA, matchedB = np.zeros(NA, bool), np.zeros(NB, bool)
-    tierA, tierB = np.full(NA, -1), np.full(NB, -1)
-    hasA, hasB = np.zeros(NA, bool), np.zeros(NB, bool)        # MAP had an ellipse candidate with D <= the cut
-    pairs, tiers, tvar, tier_labels = [], [], [], []
+    tierA, tierB, walkA, walkB = (np.full(n, -1) for n in (NA, NB, NA, NB))
+    hasA, hasB = np.zeros(NA, bool), np.zeros(NB, bool)        # MAP had a candidate that passed the link cut
+    pairs, tiers, tier_labels = [], [], []
 
-    def record(a, b, kind, label):
-        tid = len(tier_labels);  tier_labels.append(label)
-        matchedA[a], matchedB[b] = True, True
-        tierA[a], tierB[b] = tid, tid
-        pairs.append((a, b, np.full(len(a), kind, np.int8), np.full(len(a), tid)))
-
-    # ---- trajectory walk(s) over the multiplicity tiers, largest MAPs first
     for w in range(trajectory_walks):
+        grow = walk_growth ** w
+        wlab = f'walk {w + 1} ' if trajectory_walks > 1 else ''
         for k in range(nt):
             last = k == nt - 1                       # the final all-remaining bin may be treated differently
+            if last and fb.get('skip'):
+                if verbose and w == 0:
+                    print(f"final bin (mult >= {thr[k]:g}) skipped")
+                continue
             ncom = fb.get('n_min_common', n_min_common) if last else n_min_common
             rule = fb.get('tier_rule', tier_rule) if last else tier_rule
-            if last and fb.get('skip_trajectory'):
-                if w == 0:
-                    tvar.append(dict(n=0, x=np.nan, v=np.nan, m=np.nan, p=np.nan))
-                if verbose:
-                    print(f"\ntrajectory final bin (mult >= {thr[k]:g}) skipped")
-                continue
+            cut = d1s[k] * grow
             eA = np.flatnonzero(~matchedA & (LA['mult'] >= thr[k]))
             eB = np.flatnonzero(~matchedB & (LB['mult'] >= thr[k]))
-            wlab = f'walk {w + 1} ' if trajectory_walks > 1 else ''
-            info = dict(stage='trajectory', walk=w, tier=k, mult_thresh=thr[k], nA=len(eA), nB=len(eB), cut=d1s[k])
-            r_cand1 = d1s[k] * np.sqrt(nl + 1) / 1e3  # RMS over n <= nl+1 epochs >= |dx_now| / sqrt(n): misses nothing
-            I, J = _candidates(ctx, eA, eB, r_cand1)
-            n1, x1, v1, m1 = traj_features(ctx, I, J)
-            g = (n1 >= ncom) & (x1 <= d1s[k])
-            I, J, n1, x1, v1, m1 = (a[g] for a in (I, J, n1, x1, v1, m1))
-            acc = _accept(I, J, x1, NA, NB, rule)
+            # RMS over n <= nl+1 epochs >= |dx_now| / sqrt(n), so these candidate radii miss nothing
+            if sized:
+                I, J = _candidates_sized(ctx, eA, eB, cut * RA[eA] * np.sqrt(nl + 1) / 1e3,
+                                         cut * RB[eB] * np.sqrt(nl + 1) / 1e3)
+            else:
+                I, J = _candidates(ctx, eA, eB, cut * np.sqrt(nl + 1) / 1e3)
+            n1, x1, _, _, xn1 = traj_features(ctx, I, J, mass_factor=mass_factor, so_delta=so_delta)
+            dn = xn1 if sized else x1                 # size mode: RMS of |dx(t)| / R_pair(t); else kpc/h
+            g = (n1 >= ncom) & (dn <= cut)
+            I, J, dn = I[g], J[g], dn[g]
+            hasA[I], hasB[J] = True, True
+            acc = _accept(I, J, dn, NA, NB, rule)     # the winner in the (size-normalized) distance
             a1, b1 = I[acc], J[acc]
-            record(a1, b1, 0, f'trajectory {wlab}tier {k}: mult >= {thr[k]:g}')
-            info['linked'], info['matches'] = int(g.sum()), len(a1)
-            info['p99'] = float(np.percentile(x1[acc], 99)) if len(a1) else np.nan
-            # large MAPs should always have a counterpart: what is still unmatched above this tier's threshold
-            info['left_A'] = int((~matchedA & (LA['mult'] >= thr[k])).sum())
-            info['left_B'] = int((~matchedB & (LB['mult'] >= thr[k])).sum())
-            tiers.append(info)
-            if w == 0:                                          # the ellipse variances come from the first walk
-                if len(a1):
-                    p1 = pid_separation(ctx, a1, b1)
-                    tvar.append(dict(n=len(a1), x=np.mean(x1[acc].astype(np.float64)**2),
-                                     v=np.mean(v1[acc].astype(np.float64)**2),
-                                     m=np.mean(m1[acc].astype(np.float64)**2), p=p1.mean()))
-                else:
-                    tvar.append(dict(n=0, x=np.nan, v=np.nan, m=np.nan, p=np.nan))
+            tid = len(tier_labels);  tier_labels.append(f'{wlab}tier {k}: mult >= {thr[k]:g}')
+            matchedA[a1], matchedB[b1] = True, True
+            tierA[a1], tierB[b1], walkA[a1], walkB[b1] = tid, tid, w, w
+            pairs.append((a1, b1, np.full(len(a1), w, np.int8), np.full(len(a1), tid), dn[acc]))
+            tiers.append(dict(walk=w, tier=k, mult_thresh=thr[k], nA=len(eA), nB=len(eB), cut=cut,
+                              linked=int(g.sum()), matches=len(a1),
+                              p99=float(np.percentile(dn[acc], 99)) if len(a1) else np.nan,
+                              # large MAPs should always have a counterpart: still unmatched above this threshold
+                              left_A=int((~matchedA & (LA['mult'] >= thr[k])).sum()),
+                              left_B=int((~matchedB & (LB['mult'] >= thr[k])).sum())))
         if verbose:
-            wi = [t for t in tiers if t['stage'] == 'trajectory' and t['walk'] == w]
-            print(f"\ntrajectory walk{f' {w + 1}' if trajectory_walks > 1 else ''}: {len(wi)} tiers, "
-                  f"{sum(t['matches'] for t in wi)} matches (rule {rule_str(tier_rule, 'tier_rule', fb.get('skip_trajectory'))}; "
-                  f">= {n_min_common} common epochs); RMS |dx| in kpc/h")
-            _print_tier_table(wi, 'kpc/h')
+            wi = [t for t in tiers if t['walk'] == w]
+            rs = repr(tier_rule) + (", final bin skipped" if fb.get('skip') else
+                                    f", final bin {fb['tier_rule']!r}" if fb.get('tier_rule', tier_rule) != tier_rule else "")
+            print(f"\nwalk {w + 1}{f' (cut x {grow:.3g})' if w else ''}: {len(wi)} tiers, "
+                  f"{sum(t['matches'] for t in wi)} matches (rule {rs}; >= {n_min_common} common epochs); "
+                  f"RMS |dx| in {'units of R_pair' if sized else 'kpc/h'}")
+            _print_tier_table(wi, 'R_pair' if sized else 'kpc/h')
 
-    # ---- ellipse variances from the first walk's matches in the chosen tier(s)
-    ns = np.array([t['n'] for t in tvar])
-    def pooled():
-        w_ = ns / ns.sum()
-        return {kk: float(np.nansum([wi * t[kk] for wi, t in zip(w_, tvar) if t['n']])) for kk in 'xvmp'}
-    if var_from == 'all':
-        var, src = pooled(), 'all tiers pooled'
-    else:
-        kt = 0 if var_from == 'first' else int(var_from)
-        if ns[kt] >= n_min_sigma:
-            var, src = {kk: tvar[kt][kk] for kk in 'xvmp'}, f'tier {kt}'
-        else:
-            var, src = pooled(), f'all tiers pooled (tier {kt} has only {ns[kt]} matches)'
-    var['n'] = int(ns.sum()) if src.startswith('all') else int(ns[kt])
-    if verbose:
-        print(f"\nellipse variances from the trajectory matches of {src}: sig_x {np.sqrt(var['x']):.3g} kpc/h, "
-              f"sig_v {np.sqrt(var['v']):.3g} km/s, sig_m {np.sqrt(var['m']):.3g} dex, mean PID separation "
-              f"{var['p']:.3g} cells")
-
-    # ---- ellipse walk over the multiplicity tiers (then, optionally, one mutually-best sweep of what is left)
-    def ellipse_pass(eA, eB, cut, rule, label, info, n_min):
-        I, J = _candidates(ctx, eA, eB, r_cand_ellipse)
-        n2, x2, v2, m2 = traj_features(ctx, I, J)
-        D = np.sqrt(x2.astype(np.float64)**2 / var['x'] + v2.astype(np.float64)**2 / var['v']
-                    + m2.astype(np.float64)**2 / var['m'] + (pid_separation(ctx, I, J) / var['p'])**2)
-        g = (n2 >= n_min) & (D <= cut)
-        I, J, D = I[g], J[g], D[g]
-        hasA[I], hasB[J] = True, True
-        acc = _accept(I, J, D, NA, NB, rule)
-        record(I[acc], J[acc], 1, label)
-        info.update(linked=int(g.sum()), matches=int(acc.sum()), cut=cut,
-                    p99=float(np.percentile(D[acc], 99)) if acc.any() else np.nan)
-        return info
-
-    for k in (k for _ in range(ellipse_walks) for k in range(nte)):
-        last = k == nte - 1                          # the final all-remaining bin may be treated differently
-        if last and fb.get('skip_ellipse'):
-            if verbose:
-                print(f"\nellipse final bin (mult >= {thr_e[k]:g}) skipped")
-            continue
-        eA = np.flatnonzero(~matchedA & (LA['mult'] >= thr_e[k]))
-        eB = np.flatnonzero(~matchedB & (LB['mult'] >= thr_e[k]))
-        info = ellipse_pass(eA, eB, D2s[k], fb.get('ellipse_rule', ellipse_rule) if last else ellipse_rule,
-                            f'ellipse tier {k}: mult >= {thr_e[k]:g}',
-                            dict(stage='ellipse', tier=k, mult_thresh=thr_e[k], nA=len(eA), nB=len(eB)),
-                            fb.get('n_min_common_ellipse', n_min_common_ellipse) if last else n_min_common_ellipse)
-        info['left_A'] = int((~matchedA & (LA['mult'] >= thr_e[k])).sum())
-        info['left_B'] = int((~matchedB & (LB['mult'] >= thr_e[k])).sum())
-        tiers.append(info)
-    if verbose and ellipse_walks:
-        ei = [t for t in tiers if t['stage'] == 'ellipse']
-        print(f"\nellipse walk: {len(ei)} tiers, {sum(t['matches'] for t in ei)} matches (rule {rule_str(ellipse_rule, 'ellipse_rule', fb.get('skip_ellipse'))}); "
-              f"ellipse distance D")
-        _print_tier_table(ei, 'D')
-    if final_mutual:
-        eA, eB = np.flatnonzero(~matchedA), np.flatnonzero(~matchedB)
-        tiers.append(ellipse_pass(eA, eB, D2s[-1], 'mutual', 'ellipse, mutually-best sweep',
-                                  dict(stage='ellipse sweep', tier=nte, mult_thresh=ctx['mult_min'], nA=len(eA),
-                                       nB=len(eB)), n_min_common_ellipse))
-        if verbose:
-            t = tiers[-1]
-            print(f"ellipse sweep (mutually-best) over {t['nA']} old / {t['nB']} fast-directs unmatched MAPs: "
-                  f"{t['matches']} matches")
-
-    mp_ia, mp_ib, mp_pass, mp_tier = (np.concatenate(c) for c in zip(*pairs))
-    outA, outB = np.full(NA, 2), np.full(NB, 2)
-    if ellipse_walks or final_mutual:                # isolated = no ellipse candidate, so needs an ellipse stage
-        outA[~hasA & ~matchedA] = 3;  outB[~hasB & ~matchedB] = 3
-    outA[mp_ia] = mp_pass
-    outB[mp_ib] = mp_pass
+    mp_ia, mp_ib, mp_walk, mp_tier, mp_dist = (np.concatenate(c) for c in zip(*pairs)) if pairs else \
+        (np.zeros(0, np.int64), np.zeros(0, np.int64), np.zeros(0, np.int8), np.zeros(0, np.int64), np.zeros(0, np.float32))
+    outA, outB = np.full(NA, 1), np.full(NB, 1)
+    outA[~hasA] = 2;  outB[~hasB] = 2
+    outA[mp_ia] = 0;  outB[mp_ib] = 0
     dx = LB['pos'][mp_ib] - LA['pos'][mp_ia]
     dx -= L * np.round(dx / L)
-    res = dict(outA=outA, outB=outB, tier_A=tierA, tier_B=tierB, tier_labels=tier_labels, mp_ia=mp_ia, mp_ib=mp_ib,
-               mp_pass=mp_pass, mp_tier=mp_tier, mp_dx=dx, mp_dv=LB['vel'][mp_ib] - LA['vel'][mp_ia],
-               mp_dmf=(LB['mult'][mp_ib] - LA['mult'][mp_ia]) / LA['mult'][mp_ia],
-               tiers=tiers, var=var, mult_thresh=thr, n_loops=nt,
-               params=dict(d_pass1=d_pass1, n_min_common=n_min_common, trajectory_walks=trajectory_walks, ellipse_walks=ellipse_walks,
-                           tier_rule=tier_rule, var_from=var_from, D_ellipse=D_ellipse,
-                           mult_thresh_ellipse=thr_e[:-1], n_min_common_ellipse=n_min_common_ellipse,
-                           r_cand_ellipse=r_cand_ellipse, ellipse_rule=ellipse_rule, final_mutual=final_mutual))
+    res = dict(outA=outA, outB=outB, tier_A=tierA, tier_B=tierB, walk_A=walkA, walk_B=walkB, tier_labels=tier_labels,
+               mp_ia=mp_ia, mp_ib=mp_ib, mp_walk=mp_walk, mp_tier=mp_tier, mp_dist=mp_dist, mp_dx=dx,
+               mp_dv=LB['vel'][mp_ib] - LA['vel'][mp_ia], mp_dmf=(LB['mult'][mp_ib] - LA['mult'][mp_ia]) / LA['mult'][mp_ia],
+               tiers=tiers, mult_thresh=thr, n_loops=nt,
+               params=dict(d_pass1=d_pass1, link_scale=link_scale, walk_growth=walk_growth, mass_factor=mass_factor,
+                           so_delta=so_delta, n_min_common=n_min_common, trajectory_walks=trajectory_walks,
+                           tier_rule=tier_rule, final_bin=fb))
     if verbose:
         print("\n" + "\n".join(f"{tag}: " + ", ".join(f"{n} {np.mean(o == i):.3%}" for i, n in enumerate(OUTCOME_NAMES))
-                               for tag, o in (('old', outA), ('fast-directs', outB))))
-        nuA, nuB = (outA >= 2).sum(), (outB >= 2).sum()
-        print(f"unmatched: old {nuA}, fast-directs {nuB}; difference {nuA - nuB} = N_old - N_fast-directs = {NA - NB}")
+                               for tag, o in ((nmA, outA), (nmB, outB))))
+        nuA, nuB = (outA >= 1).sum(), (outB >= 1).sum()
+        print(f"unmatched: {nmA} {nuA}, {nmB} {nuB}; difference {nuA - nuB} = N_{nmA} - N_{nmB} = {NA - NB}")
     return res
 
 
@@ -463,12 +430,15 @@ def _legend(ax, max_entries=12, **kw):
 
 
 def _populations(res, by):
-    """(label, mask over matched pairs, colour) for 'all matched' plus the sub-populations: by='pass' (trajectory
-    walk / ellipse walk) or by='tier' (one per stage-tier)."""
-    pops = [('all matched', np.ones(len(res['mp_pass']), bool), 'k')]
-    if by == 'pass':
-        pops += [('trajectory walk', res['mp_pass'] == 0, 'C0'), ('ellipse walk', res['mp_pass'] == 1, 'C1')]
-    else:
+    """(label, mask over matched pairs, colour) for 'all matched' plus the sub-populations: by='walk' (one per walk,
+    i.e. per link-cut growth step) or by='tier' (one per walk-tier)."""
+    pops = [('all matched', np.ones(len(res['mp_walk']), bool), 'k')]
+    if by == 'walk':
+        nw = res['params']['trajectory_walks']
+        if nw > 1:
+            g = res['params']['walk_growth']
+            pops += [(f'walk {w + 1} (cut x {g ** w:.3g})', res['mp_walk'] == w, f'C{w % 10}') for w in range(nw)]
+    elif by == 'tier':
         labels = res['tier_labels']
         cols = plt.cm.viridis(np.linspace(0, 0.95, len(labels)))
         pops += [(lab, res['mp_tier'] == i, to_hex(cols[i])) for i, lab in enumerate(labels)]
@@ -492,7 +462,7 @@ def _panels(ctx):
 
 
 def plot_match_rate(ctx, res):
-    """Figure: fraction of MAPs matched (solid; matched in the trajectory walk only, dashed) in bins of multiplicity,
+    """Figure: fraction of MAPs matched (solid; matched in the first walk, dashed, when there are several) in bins of multiplicity,
     environmental density and environmental velocity dispersion, old = C0 and fast-directs = C3. The rest of each
     bin's MAPs are unmatched. Returns the figure."""
     panels, pbins = _panels(ctx)
@@ -503,11 +473,13 @@ def plot_match_rate(ctx, res):
             idx = np.digitize(v, bins) - 1
             good &= (idx >= 0) & (idx < len(bins) - 1)
             n_tot = np.bincount(idx[good], minlength=len(bins))
-            n_mat = np.bincount(idx[good & (out <= 1)], minlength=len(bins))
-            n_trj = np.bincount(idx[good & (out == 0)], minlength=len(bins))
+            n_mat = np.bincount(idx[good & (out == 0)], minlength=len(bins))
             ok = n_tot > 0
             ax.plot(bins[ok], n_mat[ok] / n_tot[ok], color=col, label=f'{tag}: matched')
-            ax.plot(bins[ok], n_trj[ok] / n_tot[ok], color=col, ls='--', label=f'{tag}: matched in trajectory walk')
+            if res['params']['trajectory_walks'] > 1:
+                w1 = (res['walk_A'] if tag == 'old' else res['walk_B']) == 0
+                n_w1 = np.bincount(idx[good & w1], minlength=len(bins))
+                ax.plot(bins[ok], n_w1[ok] / n_tot[ok], color=col, ls='--', label=f'{tag}: matched in walk 1')
         ax.set_xlim(bins[0], None)
         ax.set_xscale('log'); ax.set_ylim(0, 1.02); ax.grid(alpha=0.3)
         ax.set_xlabel(xlab); ax.set_ylabel('fraction of MAPs in bin')
@@ -516,7 +488,7 @@ def plot_match_rate(ctx, res):
     return fig
 
 
-def plot_unmatched(ctx, res, by='pass'):
+def plot_unmatched(ctx, res, by='walk'):
     """Figure 1: number of unmatched MAPs per bin (solid; isolated only dashed) vs multiplicity, environmental density and
     environmental velocity dispersion, old = C0 and fast-directs = C3. Figure 1b: the same three properties for the
     matched MAPs (old-run values), one histogram (counts per bin) per population. Returns (fig1, fig1b)."""
@@ -531,8 +503,8 @@ def plot_unmatched(ctx, res, by='pass'):
             idx = np.digitize(v, bins) - 1
             good &= (idx >= 0) & (idx < len(bins) - 1)
             n_tot = np.bincount(idx[good], minlength=len(bins))
-            n_unm = np.bincount(idx[good & (out >= 2)], minlength=len(bins))
-            n_iso = np.bincount(idx[good & (out == 3)], minlength=len(bins))
+            n_unm = np.bincount(idx[good & (out >= 1)], minlength=len(bins))
+            n_iso = np.bincount(idx[good & (out == 2)], minlength=len(bins))
             ok = n_tot > 0
             ax.plot(bins[ok], n_unm[ok], color=col, label=f'{tag}: unmatched')
             ax.plot(bins[ok], n_iso[ok], color=col, ls='--', label=f'{tag}: isolated')
@@ -572,7 +544,7 @@ def _log_bins(r, q, n_lin=3, nbins=30):
     return edges, top
 
 
-def plot_residuals(ctx, res, by='pass', nbins=30):
+def plot_residuals(ctx, res, by='walk', nbins=30):
     """Figure 2: residuals (fast-directs - old, current epoch) of the matched pairs, total over all matched pairs
     (black) and per population. Row 1 histograms, row 2 CDFs from the same histograms. All three x-axes are
     logarithmic. Exact matches cannot sit on a true log axis, so each magnitude has a zero bin below the smallest
@@ -637,7 +609,7 @@ def _signed_row(axs, res, pops, r, q, unit, symbol, clip_pct, max_bins=100):
     return (np.abs(r) > bins[-1]).any(axis=1).mean()
 
 
-def plot_signed_residuals(ctx, res, by='pass', clip_pct=99.9):
+def plot_signed_residuals(ctx, res, by='walk', clip_pct=99.9):
     """Figure 2b: signed per-axis residuals (fast-directs - old, current epoch) of the matched pairs, to look for a
     systematic displacement. Returns two figures, ``(positions [kpc/h, periodically wrapped], velocities [km/s])``, each with
     one panel per axis. Each panel overlays 'all matched' (black) and the populations; the legend gives each population's
@@ -661,7 +633,7 @@ def plot_signed_residuals(ctx, res, by='pass', clip_pct=99.9):
 
 def plot_unmatched_xi(ctx, res, rmin=0.04, rmax=18., nbins=20, nthreads=16):
     """Figure 3: real-space auto-correlation functions of the MAP samples of each run at the comparison epoch, with no
-    multiplicity selection beyond the eligibility cut (mult >= mult_min): all MAPs, matched, unmatched (outcome >= 2) and
+    multiplicity selection beyond the eligibility cut (mult >= mult_min): all MAPs, matched, unmatched (outcome >= 1) and
     isolated (outcome 3). Row 1 holds the unmatched and isolated samples, row 2 all and matched (their r^2 xi differ too much to share an
     axis). Left: r^2 xi(r) [(Mpc/h)^2], old solid and fast-directs dashed, one colour per sample, Poisson error bands
     (from the pair counts) on the old run. Right: xi_fast-directs / xi_old per sample. Log-spaced bins from
@@ -671,9 +643,9 @@ def plot_unmatched_xi(ctx, res, rmin=0.04, rmax=18., nbins=20, nthreads=16):
     edges = np.logspace(np.log10(rmin), np.log10(rmax), nbins + 1)
     r = edges[:-1] + np.diff(edges) / 2.
     samples = [('all', lambda o: np.ones(len(o), bool), 'k'),
-               ('matched', lambda o: o < 2, 'C2'),
-               ('unmatched', lambda o: o >= 2, 'C1'),
-               ('isolated', lambda o: o == 3, 'C3')]
+               ('matched', lambda o: o == 0, 'C2'),
+               ('unmatched', lambda o: o >= 1, 'C1'),
+               ('isolated', lambda o: o == 2, 'C3')]
     data = {}
     for tag, X, out in (('old', ctx['LA'], res['outA']), ('fast-directs', ctx['LB'], res['outB'])):
         data[tag] = {}
@@ -734,7 +706,7 @@ def plot_unmatched_cross_xi(ctx, res, rmin=0.04, rmax=18., nbins=20, nthreads=16
     edges = np.logspace(np.log10(rmin), np.log10(rmax), nbins + 1)
     r = edges[:-1] + np.diff(edges) / 2.
     runs = {'old': (ctx['LA']['pos'], res['outA'], 'C0'), 'fast-directs': (ctx['LB']['pos'], res['outB'], 'C3')}
-    pick = {'isolated': lambda o: o == 3, 'unmatched': lambda o: o >= 2, 'matched': lambda o: o < 2}
+    pick = {'isolated': lambda o: o == 2, 'unmatched': lambda o: o >= 1, 'matched': lambda o: o == 0}
     data = {}
     for tag, (pos, out, _) in runs.items():
         for name in ('isolated', 'unmatched'):
@@ -797,7 +769,7 @@ def plot_cell_position(ctx, res, cpd=None, bin_kpc=25.):
     for tag, p, out, c in (('old', ctx['pA'], res['outA'], 'C0'), ('fast-directs', ctx['pB'], res['outB'], 'C3')):
         f = (p * 1e3) % w                                          # position within the cell along each axis
         d = np.minimum(f, w - f)
-        for row, (label, sel) in enumerate((('unmatched', out >= 2), ('isolated', out == 3))):
+        for row, (label, sel) in enumerate((('unmatched', out >= 1), ('isolated', out == 2))):
             p0 = sel.mean()
             for a in range(3):
                 n = np.histogram(d[:, a], bins)[0].astype(float)
@@ -923,7 +895,7 @@ def _choose_centres(ctx, res, run, population, min_mult, n, seed):
     """``n`` random MAPs of ``run`` in ``population`` ('matched', 'unmatched' or 'isolated') with multiplicity >= ``min_mult``:
     a list of ``(run, MAP index)``."""
     X, out = (ctx['LA'], res['outA']) if run == 'old' else (ctx['LB'], res['outB'])
-    in_pop = {'matched': out < 2, 'unmatched': out >= 2, 'isolated': out == 3}
+    in_pop = {'matched': out == 0, 'unmatched': out >= 1, 'isolated': out == 2}
     if population not in in_pop:
         raise ValueError(f"population must be one of {list(in_pop)}, got {population!r}")
     cand = np.flatnonzero(in_pop[population] & ((X['mult'] >= min_mult) if min_mult is not None else True))
@@ -935,7 +907,7 @@ def _choose_centres(ctx, res, run, population, min_mult, n, seed):
 def plot_unmatched_neighborhoods(ctx, res, box=2., min_mult=None, n=3, run='old', seed=None, label_mult=False, link=True,
                                  population='unmatched', slab=None, picks=None):
     """Figure 6: the neighbourhood of ``n`` randomly chosen MAPs of one population. Each row is one chosen MAP (a MAP of
-    ``run`` = 'old' or 'fast-directs' in ``population`` = 'matched' (outcome < 2), 'unmatched' (outcome >= 2, the default)
+    ``run`` = 'old' or 'fast-directs' in ``population`` = 'matched' (outcome 0), 'unmatched' (outcome >= 1, the default)
     or 'isolated' (outcome 3), with multiplicity >= ``min_mult`` if given; it sits at the origin, drawn like any other MAP of its run) and shows the
     x-y, y-z and x-z projections of every MAP of BOTH runs inside the cube of side ``box`` [Mpc/h] centred on it
     (periodically wrapped; positions relative to the chosen MAP). The marker shows the run: open circle 'o' = old, 'x' =
@@ -974,7 +946,7 @@ def plot_unmatched_neighborhoods(ctx, res, box=2., min_mult=None, n=3, run='old'
             for tag, (Y, o, c, mk) in runs.items():
                 d = D[tag]
                 m = np.flatnonzero((np.abs(d[:, a]) <= h) & (np.abs(d[:, b]) <= h) & (np.abs(d[:, c_ax]) <= hs))
-                unm = o[m] >= 2
+                unm = o[m] >= 1
                 pair = (m if tag == 'old' else partnerB[m])         # a matched pair is labelled by its old-run index
                 members.append((tag, c, mk, d[m], Y['mult'][m], unm, pair))
             panels.append(members)
@@ -1061,7 +1033,7 @@ def plot_neighborhoods_3d(ctx, res, picks, box=2., label_mult=False, link=True, 
         for tag, (Y, o, mk) in runs.items():
             d = wrap(Y['pos'] - centre)
             m = np.flatnonzero((np.abs(d) <= h).all(axis=1))
-            unm = o[m] >= 2
+            unm = o[m] >= 1
             pair = m if tag == 'old' else partnerB[m]
             keys |= set(pair[~unm].tolist())
             members.append((tag, mk, d[m], Y['mult'][m], unm, pair))
@@ -1106,9 +1078,9 @@ def plot_neighborhoods_3d(ctx, res, picks, box=2., label_mult=False, link=True, 
     return figs
 
 
-def plot_results(ctx, res, by='pass'):
+def plot_results(ctx, res, by='walk'):
     """All five figures: ``(unmatched counts, matched-MAP properties, match rates, residuals, separation vs multiplicity)``.
-    ``by='pass'`` splits the matched population into trajectory tiers / ellipse pass, ``by='tier'`` into the individual
-    multiplicity tiers."""
+    ``by='walk'`` splits the matched population by walk (when there are several), ``by='tier'`` into the individual
+    walk-tiers."""
     f1, f1b = plot_unmatched(ctx, res, by)
     return f1, f1b, plot_match_rate(ctx, res), plot_residuals(ctx, res, by), plot_separation_multiplicity(ctx, res)

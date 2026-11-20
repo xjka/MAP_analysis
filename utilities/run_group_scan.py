@@ -65,7 +65,7 @@ SCAN_KNOBS = {
     'mass_factor': float, 'so_delta': float, 'search_factor': float, 'track_factor': float,
     'phi_first_deg': float, 'phi_lower': float, 'leave_factor': float,
     'host_velocity': str, 'f_min': float, 'n_settle': int, 'n_recent': int, 'ever_rule': str, 'merge_rule': str,
-    'prune_after': int,
+    'host_rule': str, 'rank_by': str, 'prune_after': int,
 }
 
 
@@ -153,9 +153,13 @@ def main():
     ap.add_argument('--n-recent', type=int, default=3,
                     help='window for the recent_merger output only; no effect on detection')
     ap.add_argument('--ever-rule', default='or', choices=['or', 'primary'])
-    ap.add_argument('--merge-rule', default='orbit', choices=['orbit', 'member'],
+    ap.add_argument('--merge-rule', default='member', choices=['orbit', 'member'],
                     help="what a merged pair needs to keep membership: 'orbit' requires every non-minor "
                          "constituent to have orbited, 'member' accepts infalling and takes the primary's state")
+    ap.add_argument('--host-rule', default='closest', choices=['closest', 'heaviest'],
+                    help="host among several claims: smallest r/R_host whatever the class, or orbiting-then-heaviest (old rule)")
+    ap.add_argument('--rank-by', default='epoch', choices=['epoch', 'peak'],
+                    help="order (member, host) by each epoch's multiplicity, or by peak multiplicity (old rule)")
     ap.add_argument('--prune-after', type=int, default=None)
     # Geometry knobs: scan_epochs' own defaults, previously not reachable from the command line.
     ap.add_argument('--mass-factor', type=float, default=4.5)

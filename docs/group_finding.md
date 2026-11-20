@@ -45,8 +45,9 @@ is meant to represent.
 
 The finder is a per-pair machine, not a per-object one. A **pair** is a directed `(member, host)`
 candidate relationship between two tracks, keyed on `(i, j)` and unique. Orientation is fixed by
-`rank` (descending final multiplicity), so the heavier end is always the host and a pair's key never
-changes as the two evolve.
+`rank`: with `rank_by='epoch'` (default since 2026-11) the multiplicity **at that epoch** (ties ->
+peak rank), so the heavier object now is the host now; a pair whose masses cross is flipped, keeping
+its verdict (§4, rank flips). `rank_by='peak'` is the old time-invariant order by final multiplicity.
 
 Pairs come in two **tiers**, and the whole merger design turns on the difference:
 
@@ -91,9 +92,9 @@ surrounding timeslices.
   Measured: 49.2% of all mergers are inert.
 * **A survivor that absorbed a major secondary is re-examined**, because such a merger changes what
   the object dynamically is.
-* **Rows whose member is a vanishing secondary are dropped.** The claim does not transfer: the
-  survivor is the heavier side, so its own relationship with that host stands on its own row rather
-  than being inherited from its meal.
+* **Rows whose member is a vanishing MINOR secondary are dropped**; rows whose member is a vanishing
+  MAJOR secondary are re-keyed onto the survivor as *evidence* for the merged member (every major
+  constituent must have orbited for a success, see below).
 * **Rows whose host is a vanishing secondary are re-keyed onto the survivor.** The member is still
   there and what it was orbiting is now inside the survivor. Orientation cannot reverse here.
 * **Rows between two constituents of one merged object are dropped** — the pair no longer denotes two
@@ -105,16 +106,22 @@ Reconciled claim rows are grouped per `(merged member, merged host)` and resolve
 
 | outcome | condition | result |
 |---|---|---|
-| **success** | every non-minor constituent of the member orbited some constituent of the host | orbiting, dated by the **latest** of those pericentres |
+| **success** | every non-minor constituent of the member orbited some constituent of the host | orbiting, dated by the member's **main branch** (below) |
 | **inherit** | `merge_rule` accepts the weaker evidence | copies the chosen old row |
 | **restart** | otherwise | re-measures from k with a fresh reference direction, carrying the earliest old infall epoch |
 
-`merge_rule='orbit'` (default) inherits only on a minor merger on **both sides of the pair** — one
-non-minor constituent at each end — and takes the best old row. `merge_rule='member'` inherits whenever
-every non-minor constituent of the member was at least `ST_INFALL` toward some constituent of the host,
-and takes the **primary's** own row. Since `ST_INFALL` is a pure distance test, `'member'` accepts
-proximity where `'orbit'` demands a measured pericentre; it cuts restarts by 99.4% but admits
-weaker evidence. Which is right is an empirical question for the HBT comparison.
+**Success dating** uses only rows whose member is the merged member's main branch. If its row with the
+host's main branch is orbiting, that row's pericentre and infall epochs are kept unchanged — a member
+orbiting a host that absorbs something keeps its own pericentre even if it had an earlier one about the
+absorbed object. Otherwise (the main branch orbited only absorbed pieces of the host) the pair takes the
+main branch's earliest pericentre and earliest infall over those rows.
+
+`merge_rule='member'` (default since 2026-11) inherits whenever every non-minor constituent of the
+member was at least `ST_INFALL` (inside `track_factor * R_host`) toward some constituent of the host, and
+takes the **primary's** own row (then the row already joining the two merged endpoints, then the higher
+state, then the earlier pericentre). Distance is taken as evidence of boundedness. `merge_rule='orbit'`
+inherits only on a minor merger on **both sides of the pair** and otherwise demands a measured
+pericentre from every major constituent; it restarts far more pairs.
 
 A restart does **not** generally report the member as central: the state machine promotes the row
 straight back to `ST_INFALL` in the same epoch if it is still inside `track_factor * R_host`, restoring
@@ -122,26 +129,37 @@ the original infall epoch through `carry`/`rk`.
 
 ### Orientation flips
 
-If a merged member now outranks its host, the row is **flipped** — the old host becomes the member —
+**Rank flips** (`rank_by='epoch'`, step 1b): every epoch, a claim row whose member now outweighs its
+host is flipped — roles swapped, reference direction negated, state / pericentre / infall / swept angle /
+previous v_r kept (the relative orbit is the same orbit seen from either end). Watch rows are dropped and
+re-proposed the right way round. Counted in `diag['n_rank_flips']`.
+
+**Merger flips.** If a merged member now outranks its host, the row is **flipped** — the old host becomes the member —
 keeping the verdict, with the separation direction negated and no re-test. This is sound because the
-reversal is a change of *identity*, not of rank: `rank` comes from final multiplicity and is time
-invariant, so a flipped orientation can never flip back. Measured: the demoted host is itself already a
+reversal is a change of *identity*. Measured (with the old peak rank): the demoted host is itself already a
 member of something 94.7% of the time and a sibling of the promoted object under a shared host 63.5%,
 so a flip almost always reorders two satellites inside one hierarchy. Only 0.5% of verdict-carrying
 reversals demote a true central, and of those not one is still central at z=0 (54% are absorbed).
 
-**Known acausality.** Because `rank` is built from *final* multiplicity, membership *orientation* is
-decided with z=0 masses. In 37.9% of central-demoting flips the promoted object is currently *lighter*
-than the host it demotes (median ratio 1.08). Time-invariant rank is what makes pair keys stable; a
-causal rank would fix the acausality and reintroduce orientation churn. One for the HBT comparison.
+**Acausality (fixed by `rank_by='epoch'`).** With the old peak rank, membership *orientation* was
+decided with z=0 masses: in 37.9% of central-demoting flips the promoted object was then *lighter* than
+the host it demoted (median ratio 1.08). The per-epoch rank removes this at the price of orientation
+churn when two objects' masses cross; ties fall back to the peak rank so equal masses never churn.
 
 ## 5. Per-track status
 
-From a track's own rows at epoch k: **orbiting beats infalling**, and among equals the **heaviest host
-wins**. A track with no claim row is `central`; a track whose own track has ended is `absorbed`, hosted
+From a track's own rows at epoch k, `host_rule` picks the host. `'closest'` (default) takes the claim
+(infalling or orbiting) with the smallest r / R_host at that epoch (R_host from the host's own current
+multiplicity; ties go to the heavier host), **regardless of class**, and the track's status is its state
+with that host. `host` is therefore the *immediate* host: a MAP infalling into a subhalo that orbits a
+bigger host is `infalling` (to the subhalo) even if its own pair with the bigger host is orbiting; the
+hierarchy is recovered by following `host` (`top_host`). `'heaviest'` is the rule before 2026-11:
+orbiting beats infalling, then the heaviest host (`load_scan` reports it for older runs). Within an
+epoch every pair is ordered by one rank, so hosts outrank their members and host chains cannot loop. A track with no claim row is `central`; a track whose own track has ended is `absorbed`, hosted
 by the object that absorbed it. `top_host` follows `host` transitively to the top of a hierarchy.
 
-`ever_satellite` is a persistent flag that never resets: once orbiting, always flagged. At a merger,
+`ever_satellite` is a persistent flag that never resets: once orbiting **any** host (picked as `host` or
+not), always flagged. At a merger,
 `ever_rule='or'` gives the merged object the earliest flag among its non-minor constituents;
 `'primary'` counts only the primary's.
 
@@ -175,7 +193,9 @@ itself absorbed in that interval. Compare `merged_mass` against `mult` at the sa
 | `f_min` | 0.2 | minor/major merger split; gates inertness **and** the settling window |
 | `n_settle` | 0 | epochs of suppressed pericentre detection after a **major** merger (disabled by default) |
 | `n_recent` | 3 | window for the `recent_merger` output only; no effect on detection |
-| `merge_rule` | `'orbit'` | evidence a merged pair needs to keep membership |
+| `merge_rule` | `'member'` | evidence a merged pair needs to keep membership (`'orbit'`: old default) |
+| `host_rule` | `'closest'` | host among several claims: smallest r / R_host (`'heaviest'`: old rule) |
+| `rank_by` | `'epoch'` | member/host order by this epoch's multiplicity (`'peak'`: old rule) |
 | `ever_rule` | `'or'` | how the persistent satellite flag crosses a merger |
 | `host_velocity` | `'corrected'` | whether the host's `rel_vel` correction is applied |
 | `prune_after` | `None` | drop long-idle watch rows; not needed at n800 scale |
@@ -193,5 +213,5 @@ linear in their number. Extrapolated to the full n800: ~84M pairs ever proposed,
 The headline satellite fraction has **no external anchor**, so parameter sweeps give a sensitivity
 ranking, not a winner. **HBT-HERONS is the tuning target**, not merely a validation check — in
 particular for whether satellites are bound to their indirect parents as well as their direct hosts
-(which is what makes transitive membership safe), for `merge_rule`, and for the time-invariant-rank
-acausality above.
+(which is what makes transitive membership safe), for `merge_rule`, and for whether per-epoch rank
+flips help or only churn.

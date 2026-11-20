@@ -975,8 +975,9 @@ def candidate_structure(T, orb):
 # search_factor * R_host that is not yet in the pair table is added. Each pair in the table carries the
 # same pericentre state as ``first_pericentre`` (far / infalling / orbiting / orbiting lower limit) and is
 # advanced one epoch at a time, so the state at epoch k only depends on epochs <= k. Per-MAP status and
-# host at epoch k are read off the pair table. Hosts are ordered by PEAK multiplicity (time invariant), so
-# the host graph can never contain a cycle. Merger handling: see ``_merge_surgery``.
+# host at epoch k are read off the pair table. Within an epoch every pair is ordered by one rank (this
+# epoch's multiplicity by default, see ``rank_by``), so the host graph can never contain a cycle. Merger
+# handling: see ``_reconcile_mergers``.
 # ======================================================================================================
 ST_FAR, ST_INFALL, ST_ORBIT, ST_ORBIT_LOWER = 0, 1, 2, 3        # pair states
 STATUS_NONE, STATUS_CENTRAL, STATUS_INFALLING, STATUS_ORBITING, STATUS_ABSORBED = -1, 0, 1, 2, 3  # per MAP
@@ -1119,6 +1120,20 @@ def final_mult(T):
     return T.mult[np.arange(len(T.last_k)), T.last_k]
 
 
+def rank_at(T, k, peak=None):
+    """(N,) rank by multiplicity AT EPOCH k, descending (0 = heaviest); ties (common: multiplicities are
+    integers) and tracks not alive at k are ordered by ``peak_rank`` so the order is stable in time
+    wherever the masses do not actually cross. Not-alive tracks rank after every alive one."""
+    if peak is None:
+        peak = peak_rank(T)
+    m = T.mult[:, k].astype(np.float64)
+    m = np.where(np.isfinite(m), m, -np.inf)
+    order = np.lexsort((peak, -m))
+    rank = np.empty(len(order), np.int64)
+    rank[order] = np.arange(len(order))
+    return rank
+
+
 def peak_rank(T):
     """Rank by final (== peak, see ``final_mult``) multiplicity, descending (0 = heaviest); ties ->
     higher density, then formation id. Time invariant, so 'j hosts i' never reverses along the history."""
@@ -1129,7 +1144,7 @@ def peak_rank(T):
     return rank
 
 
-def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
+def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='member'):
     """Carry the pair table across the mergers completing at epoch k.
 
     ``S`` are the secondary track rows that vanish here and ``M[x]`` the survivor each one joins
@@ -1150,9 +1165,9 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
     * A survivor that absorbed a MAJOR secondary is re-examined, because such a merger changes what
       the object dynamically is, and a pericentre measured against its old self is no longer evidence
       about its new self.
-    * Rows whose MEMBER is a vanishing secondary are dropped. The track is gone and its membership
-      claim does not transfer: the survivor is by definition the heavier side, so its own
-      relationship with that host stands on its own row rather than being inherited from its meal.
+    * Rows whose MEMBER is a vanishing MINOR secondary are dropped. Rows whose member is a vanishing
+      MAJOR secondary are re-keyed onto the survivor as evidence for the merged member (a success
+      needs every major constituent to have orbited; see below).
     * Rows whose HOST is a vanishing secondary are re-keyed onto the survivor. The member is still
       there and what it was orbiting is now inside the survivor, so the claim stands. The orientation
       cannot reverse here: the member was lighter than the secondary, which is lighter than the
@@ -1167,9 +1182,10 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
     Claim rows are grouped per (merged member, merged host) and resolved as:
 
       * ``success``  every non-minor constituent of the member orbited some constituent of the host,
-        so the merged pair is orbiting.  It is dated by the MAIN BRANCH constituent's own pericentre
-        (falling back to the earliest constituent's), carrying that row's ``reason`` and lower-limit
-        flag with it -- see the dating note below.
+        so the merged pair is orbiting.  It is dated by the member's MAIN BRANCH only: its row with the
+        host's main branch if that one is orbiting (pericentre and infall unchanged), else the earliest
+        pericentre / infall of the main branch about any host constituent. ``reason`` and the
+        lower-limit flag come with the dating row.
       * ``inherit``  not every constituent orbited, but ``merge_rule`` accepts the evidence anyway.
         'orbit' (default) accepts only a minor merger on both sides of the pair -- one non-minor
         constituent each -- and takes the best old row. 'member' accepts whenever every non-minor
@@ -1185,9 +1201,9 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
 
     ORIENTATION FLIPS. If a merged member now outranks its host the row is flipped -- the old host
     becomes the member -- keeping the verdict, with the separation direction negated and no re-test.
-    This is sound because the reversal is a change of IDENTITY, not of rank: ``rank`` comes from final
-    multiplicity (see ``peak_rank``) and is time invariant, so a flipped orientation can never flip
-    back. On n800 col000 file 0 the demoted host is itself already a member of something 94.7% of the
+    ``rank`` is this epoch's (``scan_epochs`` ``rank_by``); with rank_by='peak' it is time invariant,
+    so a flipped orientation can never flip back, while with 'epoch' a later mass crossing can flip it
+    again (handled by the rank-flip step in ``scan_epochs``). On n800 col000 file 0 the demoted host is itself already a member of something 94.7% of the
     time and a sibling of the promoted object under a shared host 63.5%, so a flip almost always
     reorders two satellites inside one hierarchy rather than promoting one above a true central.
     """
@@ -1250,24 +1266,34 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
         gperi = np.full(G, -1, np.int64)
         greason = np.zeros(G, np.int64)
         glower = np.zeros(G, bool)
+        g_intact = np.zeros(G, bool)          # the dating row is (member main branch, host main branch)
+        g_src_inf = np.full(G, -1, np.int64)  # that row's own infall epoch
+        jrow = A['j'][ev_rows]
         if o.size:
             o = o[np.lexsort((A['peri'][ev_rows][o], member[o], g[o]))]
             u = o[np.r_[True, (g[o][1:] != g[o][:-1]) | (member[o][1:] != member[o][:-1])]]
             np.add.at(n_orb, g[u], 1)
-            # DATING FOLLOWS THE MAIN BRANCH.  A MAP that merges onto the primary was bound to it, and
-            # the primary is orbiting the host, so the secondary was already inside the same potential:
-            # its own (possibly later) pericentre is not evidence that the merged object only arrived
-            # then.  Nor may it BACKDATE the primary -- a small non-minor constituent that had orbited
-            # the host for ages would otherwise hand its epoch to an object that is mostly primary and
-            # only just arrived.  ``reason`` and the lower-limit flag travel with the epoch they
-            # describe rather than being maxed/or-ed independently of it.  Fallback, if the primary has
-            # no orbiting row at all: the earliest constituent pericentre.
-            pu, gu = A['peri'][ev_rows][u].astype(np.int64), g[u]
-            ordr = np.lexsort((pu, -(member[u] == gMi[gu]).astype(np.int64), gu))
-            pick = ordr[np.r_[True, gu[ordr][1:] != gu[ordr][:-1]]]
-            gperi[gu[pick]] = pu[pick]
-            greason[gu[pick]] = A['reason'][ev_rows][u][pick]
-            glower[gu[pick]] = st[u][pick] == ST_ORBIT_LOWER
+            # DATING (success) FOLLOWS THE MEMBER'S MAIN BRANCH AND, IF POSSIBLE, THE HOST IT ORBITED.
+            # Only rows whose member is the merged member's main branch date the merged pair: a major
+            # constituent of the member may neither backdate nor postdate it. Among those, the row with
+            # the host's main branch wins outright -- if the member was orbiting the host and the host
+            # absorbed something, the member's pericentre is still the one it had about the host, even
+            # if it had an earlier pericentre about the object the host absorbed (nothing changes). Only
+            # if the main branch orbited nothing but absorbed pieces of the host does the earliest of
+            # those pericentres date it. ``reason`` and the lower-limit flag travel with the chosen
+            # row. (A success group always has an orbiting main-branch row -- the main branch is one of
+            # the non-minor constituents that must all have orbited -- so the last key is a safeguard.)
+            go = g[o]
+            mb = (member[o] == gMi[go]).astype(np.int64)
+            hb = (jrow[o] == gMj[go]).astype(np.int64)
+            ordr = np.lexsort((A['peri'][ev_rows][o], -(mb & hb), -mb, go))
+            pick = o[ordr[np.r_[True, go[ordr][1:] != go[ordr][:-1]]]]
+            gp = g[pick]
+            gperi[gp] = A['peri'][ev_rows][pick]
+            greason[gp] = A['reason'][ev_rows][pick]
+            glower[gp] = st[pick] == ST_ORBIT_LOWER
+            g_intact[gp] = (member[pick] == gMi[gp]) & (jrow[pick] == gMj[gp])
+            g_src_inf[gp] = A['infall'][ev_rows][pick]
         # membership evidence (merge_rule='member'): distinct member constituents that reached ST_INFALL
         n_mem = np.zeros(G, np.int64)
         mr_ = np.flatnonzero(st >= ST_INFALL)
@@ -1279,6 +1305,11 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
         has_inf = inf >= 0
         np.minimum.at(ginfall, g[has_inf], inf[has_inf])
         ginfall = np.where(ginfall == 10 ** 9, -1, ginfall)
+        # earliest infall over the MEMBER MAIN BRANCH's rows only (success dating, see above)
+        gmain_inf = np.full(G, 10 ** 9, np.int64)
+        mbi = has_inf & (member == gMi[g])
+        np.minimum.at(gmain_inf, g[mbi], inf[mbi])
+        gmain_inf = np.where(gmain_inf == 10 ** 9, -1, gmain_inf)
         gbest = np.full(G, -1, np.int64)
         np.maximum.at(gbest, g, st)
         gng = np.zeros(G, np.int64)
@@ -1316,7 +1347,10 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
         new['state'][success] = np.where(glower[success], ST_ORBIT_LOWER, ST_ORBIT)
         new['peri'][success] = gperi[success]
         new['reason'][success] = greason[success]
-        new['infall'][success] = np.where(ginfall[success] >= 0, ginfall[success], gperi[success])
+        # infall: the dating row's own when it is (main branch, host main branch) -- nothing changes --
+        # else the earliest infall of the member's main branch; failing both, the pericentre
+        s_inf = np.where(g_intact, g_src_inf, gmain_inf)
+        new['infall'][success] = np.where(s_inf[success] >= 0, s_inf[success], gperi[success])
         new['last_eval'][success] = -2
         new['state'][restart], new['carry'][restart] = ST_FAR, ginfall[restart]
         new['rk'][restart], new['last_eval'][restart] = k, -2
@@ -1334,8 +1368,8 @@ def _reconcile_mergers(tb, S, M, minor, rank, k, merge_rule='orbit'):
 def _propose_watch(tb, T, k, alive_idx, rank, radius_fn, search_factor, box, workers, chunk=200_000):
     """Add WATCH rows for every (member, host) pair within ``search_factor`` * R_host at epoch k.
 
-    Orientation is fixed by ``rank`` (final multiplicity), so the heavier end is always the host and a
-    pair's key never changes as the two evolve. Keys the table already holds are skipped by
+    Orientation is fixed by ``rank`` (this epoch's, or the peak one with rank_by='peak'), so the
+    heavier end is always the host. Keys the table already holds are skipped by
     ``_PairTable.propose``, so an existing measurement is never overwritten by a blank row.
     """
     p = np.mod(T.pos[alive_idx, k].astype(np.float64), box)
@@ -1362,7 +1396,8 @@ def _propose_watch(tb, T, k, alive_idx, rank, radius_fn, search_factor, box, wor
 class EpochScan:
     """Output of ``scan_epochs``: per (track, epoch) classification, all indexed like ``T`` (N tracks, K epochs)."""
     status: np.ndarray       # (N,K) int8: -1 not formed, 0 central, 1 infalling, 2 orbiting (satellite), 3 absorbed
-    host: np.ndarray         # (N,K) int32: direct host (most massive object orbited, else infalled-toward); the
+    host: np.ndarray         # (N,K) int32: direct host, chosen by params['host_rule']: smallest r/R_host of
+                             #   all claims ('closest'; status is the state with it) or orbited-then-heaviest; the
                              #   track itself for a central; the object absorbed into for status 3; -1 if none
     infall_epoch: np.ndarray # (N,K) int16: epoch index the pair with ``host`` started infalling (-1: none)
     peri_epoch: np.ndarray   # (N,K) int16: pericentre epoch w.r.t. ``host`` (status 2; a bound if lower_reason>0)
@@ -1373,7 +1408,8 @@ class EpochScan:
     ever_satellite: np.ndarray  # (N,K) bool: has ever had status 'orbiting' (persists through resets; see ever_rule)
     ever_epoch: np.ndarray   # (N,) int16: epoch it first became a satellite (-1: never), final value
     ever_host: np.ndarray    # (N,) int32: its host then (-1: never)
-    rank: np.ndarray         # (N,) peak-multiplicity rank (0 = heaviest)
+    rank: np.ndarray         # (N,) PEAK-multiplicity rank (0 = heaviest); with params['rank_by'] == 'epoch' the
+                             #   scan ordered pairs by each epoch's multiplicity instead (rank_at(T, k))
     params: dict
     diag: dict               # per-epoch arrays; see scan_epochs
     host_ngen: np.ndarray = None   # (N,K) int16: DIAGNOSTIC ONLY, read by no rule: how many mergers the
@@ -1459,7 +1495,7 @@ def _advance_pairs(A, e, T, k, box, z, hubble_a, radius_fn, host_velocity, track
 def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_factor=2.0,
                 phi_first=math.cos(math.radians(45)), phi_lower=-0.8, host_velocity='raw',
                 f_min=0.2, n_settle=0, n_recent=3, leave_factor=3.0, prune_after=None, ever_rule='or',
-                merge_rule='orbit', workers=8, verbose=False):
+                merge_rule='member', host_rule='closest', rank_by='epoch', workers=8, verbose=False):
     """Causal central / infalling / orbiting / absorbed status of EVERY track at EVERY epoch.
 
     ``T`` must come from ``read_forest``. Each epoch runs four stages:
@@ -1467,11 +1503,12 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
       1. RECONCILE the pair table across the mergers completing at this epoch (``_reconcile_mergers``).
          A merger disturbs only what it changed: a survivor that absorbed nothing but minor secondaries
          is left completely alone, so trivial MAPs merging in perturb nothing.
+     1b. FLIP pairs whose member now outweighs its host (``rank_by='epoch'``), keeping the verdict.
       2. PROPOSE watch rows for pairs now within ``search_factor`` * R_host (``_propose_watch``).
       3. ADVANCE every pair with both ends alive through the pericentre state machine
          (``_advance_pairs``).
-      4. CLASSIFY each track from its own rows: orbiting beats infalling, and among equals the
-         heaviest host wins.
+      4. CLASSIFY each track from its own rows: ``host_rule`` picks the host (default: the closest in
+         r / R_host), and the track's status is its state with that host.
 
     Parameters beyond the geometry (``mass_factor``/``so_delta`` enter only through their ratio):
 
@@ -1497,8 +1534,26 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
     prune_after: drop never-orbiting pairs after this many consecutive epochs beyond ``search_factor``
         * R_host (None: keep every pair). Not needed at n800 scale even with no cut -- the table holds
         ~26 rows per track whether or not the cut is applied -- so it defaults off.
-    merge_rule: what it takes for a merged pair to keep its membership, 'orbit' or 'member'; see
-        ``_reconcile_mergers``.
+    merge_rule: what it takes for a merged pair to keep its membership; see ``_reconcile_mergers``.
+        'member' (default since 2026-11): every non-minor constituent of the member was at least
+        infalling (inside ``track_factor`` * R_host) toward the host, and the merged pair inherits the
+        main branch's row. 'orbit': only a merger that is minor on both sides inherits; any other
+        incomplete orbit evidence restarts the pair.
+    rank_by: which multiplicity orders a pair into (member, host). 'epoch' (default since 2026-11): the
+        multiplicity AT EACH EPOCH (ties -> peak rank), so the heavier object now is the host now; a
+        pair whose order reverses is flipped, keeping its verdict (see the rank-flip step below).
+        'peak': the time-invariant peak (= final) multiplicity, the rule before 2026-11, which decides
+        orientation with z = 0 masses (acausal).
+    host_rule: which host a track joins when it has several claims (pairs at least infalling).
+        'closest' (default): the smallest r / R_host at this epoch (R_host from that host's own current
+        multiplicity; ties -> the heavier host), REGARDLESS of class, and the track's status is its state
+        with that host. So ``host`` is the immediate host: a track infalling into a subhalo that itself
+        orbits a bigger host is 'infalling' to the subhalo, even if its own pair with the bigger host is
+        orbiting -- the hierarchy is recovered by following ``host`` (``top_host``).
+        'heaviest': orbiting beats infalling, then the heaviest host (by ``rank_by``; the rule before
+        2026-11 used the peak rank). Hosts are always heavier than their members (watch rows are only proposed toward
+        heavier tracks), so host chains cannot loop under either rule. ``ever_satellite`` is set by an
+        orbiting pair with ANY host, picked or not.
     ever_rule: 'or' (default): at a merger the merged object is flagged ever_satellite if ANY non-minor
         constituent was (with the earliest such epoch/host); 'primary': only the primary's own flag
         counts. The orbit state can reset at a merger; the ever flag never does.
@@ -1511,6 +1566,10 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
         raise ValueError("ever_rule must be 'or' or 'primary'")
     if merge_rule not in ('orbit', 'member'):
         raise ValueError("merge_rule must be 'orbit' or 'member'")
+    if host_rule not in ('closest', 'heaviest'):
+        raise ValueError("host_rule must be 'closest' or 'heaviest'")
+    if rank_by not in ('epoch', 'peak'):
+        raise ValueError("rank_by must be 'epoch' or 'peak'")
     if T.parent_track is None:
         raise ValueError("scan_epochs needs read_forest Trajectories")
     if T.merge_mult is None or T.merge_total is None:
@@ -1524,7 +1583,8 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
     om = float(T.header['Omega_M'])
     hubble_a = 100 * np.sqrt(om * (1 + z) ** 3 + 1 - om) / (1 + z)
     radius_fn = lambda m, zz: halo_radius(m, zz, T.header, mass_factor, so_delta)
-    rank = peak_rank(T)
+    peak = peak_rank(T)
+    rank = peak
     alive_all = np.isfinite(T.pos[:, :, 0])
     status = np.full((N, K), STATUS_NONE, np.int8)
     host_o = np.full((N, K), -1, np.int32)
@@ -1541,10 +1601,12 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
     last_merge = np.full(N, -10 ** 6, np.int64)
     diag = {n: np.zeros(K, np.int64) for n in
             ('n_pairs', 'n_new', 'n_suppressed_flips', 'n_restart', 'n_inherit', 'n_orbit_merge',
-             'n_merged', 'n_inert', 'n_dropped', 'n_flipped', 'n_ever_gained_or')}
+             'n_merged', 'n_inert', 'n_dropped', 'n_flipped', 'n_ever_gained_or', 'n_rank_flips')}
     tb = _PairTable(N)
     absorbed = (T.parent_track >= 0) & (T.merge_k < K)
     for k in range(K):
+        if rank_by == 'epoch':
+            rank = rank_at(T, k, peak)
         # ---- 1. mergers completing at this epoch ----------------------------------------------------
         S = np.flatnonzero(absorbed & (T.merge_k == k))
         if S.size:
@@ -1583,6 +1645,23 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
                     ever_now[tgt[better]] = True
         if len(tb):                                    # drop pairs with a dead end (absorbed / ended)
             tb.keep((T.last_k[tb.a['i']] >= k) & (T.last_k[tb.a['j']] >= k))
+        # ---- 1b. rank flips: a member that now outweighs its host swaps roles with it ----------------
+        # The relative orbit of two objects is the same orbit seen from either end, so the verdict
+        # (state, pericentre, infall, swept angle, previous v_r) is kept and only the reference direction
+        # is negated. Watch rows are dropped; step 2 re-proposes them the right way round. Only rows with
+        # both ends alive are tested (the order of a missing track is undefined).
+        if rank_by == 'epoch' and len(tb):
+            A = tb.a
+            rev = alive_all[A['i'], k] & alive_all[A['j'], k] & (rank[A['i']] < rank[A['j']])
+            if rev.any():
+                fr = np.flatnonzero(rev & (A['state'] >= ST_INFALL))
+                rv = {nm: A[nm][fr].copy() for nm in A}
+                rv['i'], rv['j'] = A['j'][fr].copy(), A['i'][fr].copy()
+                rv['ref'] = -rv['ref']
+                tb.keep(~rev)
+                if fr.size:
+                    tb.graft(rv)
+                diag['n_rank_flips'][k] = int(fr.size)
         # ---- 2. new watch rows from this epoch's tree ------------------------------------------------
         alive_idx = np.flatnonzero(alive_all[:, k])
         if alive_idx.size > 1:
@@ -1597,12 +1676,16 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
             i, j, st, peri, infall, reason, r, Rh = _advance_pairs(
                 A, e, T, k, box, z, hubble_a, radius_fn, host_velocity, track_factor, leave_factor,
                 search_factor, phi_first, phi_lower, n_settle, last_merge, diag)
-            # ---- 4. per-track status: orbiting beats infalling, then the heaviest host ----------------
+            # ---- 4. per-track status: host_rule picks the host (see scan_epochs) ----------------------
             cls_rows = np.flatnonzero(st >= ST_INFALL)
             if cls_rows.size:
                 ci_ = i[cls_rows]
                 cls = np.where(st[cls_rows] >= ST_ORBIT, 2, 1)
-                sx = np.lexsort((rank[j[cls_rows]], -cls, ci_))
+                x_ = r[cls_rows] / Rh[cls_rows]
+                if host_rule == 'closest':   # smallest r / R_host whatever the class; ties -> heavier host
+                    sx = np.lexsort((rank[j[cls_rows]], x_, ci_))
+                else:                        # orbiting beats infalling, then the heaviest host
+                    sx = np.lexsort((rank[j[cls_rows]], -cls, ci_))
                 sx = sx[np.r_[True, ci_[sx][1:] != ci_[sx][:-1]]]
                 pick, mem = cls_rows[sx], ci_[sx]
                 status[mem, k] = np.where(cls[sx] == 2, STATUS_ORBITING, STATUS_INFALLING)
@@ -1612,11 +1695,19 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
                 lower_o[mem, k] = np.where(st[pick] == ST_ORBIT_LOWER, reason[pick], 0)
                 xr_o[mem, k] = (r[pick] / Rh[pick]).astype(np.float16)
                 ngen_o[mem, k] = A['ngen'][e][pick]
-                newsat = mem[(cls[sx] == 2) & ~ever_now[mem]]
-                if newsat.size:
-                    sel_ = np.isin(mem, newsat)
-                    ever_now[mem[sel_]] = True
-                    ever_ep[mem[sel_]], ever_host[mem[sel_]] = k, j[pick][sel_]
+                # ever_satellite: orbiting ANY host counts, whether or not that host was picked above (under
+                # 'closest' a track can be infalling into its picked host while orbiting another one); the
+                # recorded host is the orbited one host_rule prefers. Under 'heaviest' this is the old rule.
+                ob = cls == 2
+                if ob.any():
+                    ob_rows, ob_i, ob_x = cls_rows[ob], ci_[ob], x_[ob]
+                    so = (np.lexsort((rank[j[ob_rows]], ob_x, ob_i)) if host_rule == 'closest'
+                          else np.lexsort((rank[j[ob_rows]], ob_i)))
+                    so = so[np.r_[True, ob_i[so][1:] != ob_i[so][:-1]]]
+                    g_ = ~ever_now[ob_i[so]]
+                    newsat, nh = ob_i[so][g_], j[ob_rows[so]][g_]
+                    ever_now[newsat] = True
+                    ever_ep[newsat], ever_host[newsat] = k, nh
             if prune_after is not None:
                 tb.keep(~((tb.a['state'] < ST_ORBIT) & (tb.a['far'] >= prune_after)))
         recent_o[:, k] = alive_all[:, k] & (k - last_merge < n_recent)
@@ -1632,12 +1723,12 @@ def scan_epochs(T, mass_factor=4.5, search_factor=3.0, so_delta=200.0, track_fac
     return EpochScan(status=status, host=host_o, infall_epoch=infall_o, peri_epoch=peri_o,
                      lower_reason=lower_o, recent_merger=recent_o, r_over_R=xr_o, host_ngen=ngen_o,
                      ever_satellite=ever_o, ever_epoch=ever_ep, ever_host=ever_host,
-                     merged_mass=T.merged_mass, rank=rank, diag=diag,
+                     merged_mass=T.merged_mass, rank=peak, diag=diag,
                      params=dict(mass_factor=mass_factor, search_factor=search_factor, so_delta=so_delta,
                                  track_factor=track_factor, phi_first=phi_first, phi_lower=phi_lower,
                                  host_velocity=host_velocity, f_min=f_min, n_settle=n_settle, n_recent=n_recent,
                                  leave_factor=leave_factor, prune_after=prune_after, ever_rule=ever_rule,
-                                 merge_rule=merge_rule))
+                                 merge_rule=merge_rule, host_rule=host_rule, rank_by=rank_by))
 
 
 def top_host(sc, k):
@@ -1823,6 +1914,8 @@ def load_scan(path):
     diag = dict(np.load(path / 'diag.npz'))
     diag.pop('redshift', None)
     params = json.loads((path / 'summary.json').read_text())['params']
+    params.setdefault('host_rule', 'heaviest')   # scans before host_rule existed used the heaviest host
+    params.setdefault('rank_by', 'peak')         # ... and the time-invariant peak rank
     return EpochScan(status=z['status'], host=z['host'], infall_epoch=z['infall_epoch'], peri_epoch=z['peri_epoch'],
                      lower_reason=z['lower_reason'], recent_merger=z['recent_merger'], r_over_R=z['r_over_R'],
                      ever_satellite=z['ever_satellite'], ever_epoch=z['ever_epoch'], ever_host=z['ever_host'],

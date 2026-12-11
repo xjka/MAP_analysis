@@ -1,0 +1,48 @@
+#!/bin/bash -l
+
+# DM power spectra of Abacus / TNG particle outputs, cached for the comparison in
+# notebooks/Matching.ipynb (see utilities/dm_pk.py).
+#
+#   qsub run_dm_pk.pbs
+#   qsub -v REDSHIFTS="0 0.5 1",FRAC=0.02 run_dm_pk.pbs
+#   qsub -v ABACUS=/flare/Abacus/ajohnson/FLAMINGO_L1_m9-Abacus_flagship_params,TNG=none run_dm_pk.pbs
+#
+# Variables (qsub -v):  ABACUS=sim dir(s) ("none" to skip)   TNG=TNG output/ basePath ("none" to skip)
+#   REDSHIFTS="..."   NMESH=mesh size   FRAC=Abacus sampling fraction (default 0.01 for 'all' outputs)
+#   MAXP=TNG particle count   NWORKERS=file-reading processes   FORCE=1 to recompute cached entries
+#   EXTRA="..."=any further dm_pk.py arguments, e.g. EXTRA="--map-weight mult" (MAPs are excluded by default)
+# Memory: each Abacus worker holds one decompressed 'all' file (~24 GB for 1e9 rows), so
+# NWORKERS=4 needs ~100 GB plus the 1024^3 mesh. FLAMINGO is not fetched here (no network on
+# compute nodes); see the dm_pk.py docstring.
+
+#PBS -A Abacus
+#PBS -N dm_pk
+#PBS -k doe
+#PBS -q debug
+#PBS -j oe
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=home_fs:flare_fs
+#PBS -o analysis_data/dm_pk.out
+
+cd $HOME/abacus
+. env/aurora.sh
+cd $HOME/MAP_analysis
+
+ABACUS=${ABACUS:-/flare/Abacus/ajohnson/AbacusAurora_FLAMINGO_D3A_N2500}
+TNG=${TNG:-/flare/Abacus/ajohnson/TNG300/TNG300-2/output/}
+REDSHIFTS=${REDSHIFTS:-0 0.5 1}
+NMESH=${NMESH:-1024}
+MAXP=${MAXP:-1e8}
+NWORKERS=${NWORKERS:-4}
+EXTRA=${EXTRA:-}
+
+ARGS="--redshifts $REDSHIFTS --nmesh $NMESH --max-p $MAXP --nworkers $NWORKERS"
+if [ "$ABACUS" != "none" ]; then ARGS="$ARGS --abacus $ABACUS"; fi
+if [ "$TNG" != "none" ]; then ARGS="$ARGS --tng $TNG"; fi
+if [ -n "${FRAC:-}" ]; then ARGS="$ARGS --frac $FRAC"; fi
+if [ -n "${FORCE:-}" ]; then ARGS="$ARGS --force"; fi
+
+echo "$(date): dm_pk.py $ARGS $EXTRA"
+python utilities/dm_pk.py $ARGS $EXTRA
+echo "$(date): done"

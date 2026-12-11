@@ -15,7 +15,7 @@
 
 set -u
 
-for d in /flare/Abacus/ajohnson/Tuning_png; do
+for d in /flare/Abacus/ajohnson/Tuning_tng_lagr_hod/spec_78ff1fc9ff/ /flare/Abacus/ajohnson/Tuning_tng_lagr_xi/spec_78ff1fc9ff/;  do
     # A failed cd would leave us in $HOME (bash -l), so never fall through to rm.
     cd "$d" || { echo "cd $d failed" >&2; exit 1; }
     [ "$(pwd -P)" = "$(readlink -f "$d")" ] || { echo "not in $d" >&2; exit 1; }

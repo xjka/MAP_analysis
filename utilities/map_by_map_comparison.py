@@ -44,6 +44,63 @@ OUTCOME_NAMES = ['matched', 'unmatched (had a linked candidate)', 'isolated (no 
 # ----------------------------------------------------------------------------------------------------------------
 # setup: everything that is expensive to build or read and does not depend on the matching parameters
 # ----------------------------------------------------------------------------------------------------------------
+def prepare_run(ml, sdir, z_cmp, mult_min, n_lookback=8, minor_frac=0.1, nworkers=16, tag='', verbose=True):
+    """One run's half of a matching context: its MAPs with mult >= ``mult_min`` at the timeslice nearest ``z_cmp``
+    and their dominant-branch histories (see ``prepare``). Returns ``(X, h)``: ``X`` the current-epoch arrays (plus
+    ``rows``, the indices of those MAPs in ``ml``) and ``h`` the histories, rows aligned with ``X``. Building the two
+    halves separately lets one run be matched against many others without re-reading its histories
+    (``combine_runs``)."""
+    assert 'pid' in ml, "re-read the maplogs with compute_pids=True"
+    step, zs = map_step_for_redshift(ml, z_cmp)
+    heads = ml['control'] == 4 * step + 3                           # all timeslice heads at this step, file order
+    sel = ml['mult'][heads] >= mult_min
+    m = heads & (ml['mult'] >= mult_min)
+    X = dict(step=step, z=zs, sdir=sdir, tag=tag, rows=np.flatnonzero(m),
+             pos=ml['pos'][m].astype(np.float64), vel=ml['vel'][m].astype(np.float64),
+             mult=ml['mult'][m].astype(np.float64), pid=ml['pid'][m],
+             dens=ml['density'][m].astype(np.float64), sigv=ml['vel_disp'][m].astype(np.float64))
+    if verbose:
+        print(f"{tag}: step {step}, z={zs:.5f}")
+    h = read_maplog_histories(sdir, step, select=sel, n_back=n_lookback, nworkers=nworkers, minor_frac=minor_frac)
+    assert len(h['kind']) == len(X['mult'])
+    assert np.array_equal(h['pos'][:, 0].astype(np.float64), X['pos']), f"{tag}: history rows not aligned"
+    h = dict(pos=h['pos'], vel=h['vel'], mult=h['mult'], epoch=h['epoch'], kind=h['kind'],
+             truncated=h['truncated'], n_minor=h['n_minor'])
+    if verbose:
+        nep = (h['kind'] == 3).sum(1)
+        print(f"{tag}: epochs since last {'major ' if minor_frac else ''}merger (incl. current, capped at "
+              f"{n_lookback + 1}): p10/50/90 = {np.percentile(nep, [10, 50, 90]).tolist()}; cut off at n_lookback: "
+              f"{h['truncated'].mean():.1%}" + (f"; walked through >=1 minor merger: {(h['n_minor'] > 0).mean():.1%}"
+                                               if minor_frac else ""))
+    return X, h
+
+
+def combine_runs(runA, runB, header, z_cmp, mult_min, n_lookback, minor_frac, names=None, verbose=True):
+    """Matching context from two ``prepare_run`` halves (run A, run B); ``header`` is run A's maplog header (box
+    size, NP, CPD). ``names`` labels the runs in ``match``'s printout (default 'old', 'fast-directs')."""
+    (LA, HA), (LB, HB) = runA, runB
+    L = header['BoxSize']
+    NA, NB = len(LA['mult']), len(LB['mult'])
+    nA, nB = names or ('old', 'fast-directs')
+    if verbose:
+        print(f"\nMAPs with mult >= {mult_min}:  {nA} {NA},  {nB} {NB},  difference ({nA} - {nB}) = "
+              f"{NA - NB} ({(NA - NB) / NA:+.4%} of {nA})")
+        mbins = [mult_min, 30, 50, 100, 300, 1000, 1e4, np.inf]
+        ca, cb = np.histogram(LA['mult'], mbins)[0], np.histogram(LB['mult'], mbins)[0]
+        print(f"{'multiplicity':>16s} {nA:>13s} {nB:>13s} {'difference':>10s}")
+        for lo, hi, a, b in zip(mbins[:-1], mbins[1:], ca, cb):
+            print(f"{f'[{lo:g}, {hi:g})':>16s} {a:13d} {b:13d} {a - b:10d}")
+    pA = (LA['pos'] + L / 2) % L;  pA[pA >= L] = 0.                 # KD-tree coordinates in [0, L)
+    pB = (LB['pos'] + L / 2) % L;  pB[pB >= L] = 0.
+    ippd = int(round(float(header['NP']) ** (1 / 3)))
+    ctx = dict(L=L, cpd=int(header.get('CPD', 0)), mult_min=mult_min, z_cmp=z_cmp, n_lookback=n_lookback,
+               minor_frac=minor_frac, NP=float(header['NP']), NA=NA, NB=NB, LA=LA, LB=LB,
+               HA=HA, HB=HB, pA=pA, pB=pB, ippd=ippd)
+    if names is not None:
+        ctx['names'] = tuple(names)
+    return ctx
+
+
 def prepare(maplog, maplog2, sim, sim2, z_cmp=0.2, n_lookback=8, minor_frac=0.1, nworkers=16, verbose=True):
     """Select the MAPs of both runs at the timeslice nearest ``z_cmp``, read their histories (at most ``n_lookback``
     epochs back, current excluded; dominant branch to the last MAJOR merger, walking through minor mergers whose
@@ -52,55 +109,9 @@ def prepare(maplog, maplog2, sim, sim2, z_cmp=0.2, n_lookback=8, minor_frac=0.1,
     ``read_maplog_dir(..., compute_pids=True)``; ``sim``/``sim2`` are the run directories. Returns a context dict
     to pass to ``match`` and ``plot_results``."""
     mult_min = maplog['header'].get('Map_MinMultiplicity', 20)      # no MAP can have fewer particles than this
-    L = maplog['header']['BoxSize']
-    runs = []
-    for ml, sdir, tag in ((maplog, sim, 'old'), (maplog2, sim2, 'fast-directs')):
-        assert 'pid' in ml, "re-read the maplogs with compute_pids=True"
-        step, zs = map_step_for_redshift(ml, z_cmp)
-        heads = ml['control'] == 4 * step + 3                       # all timeslice heads at this step, file order
-        sel = ml['mult'][heads] >= mult_min
-        m = heads & (ml['mult'] >= mult_min)
-        X = dict(step=step, z=zs, sdir=sdir, tag=tag, sel=sel,
-                 pos=ml['pos'][m].astype(np.float64), vel=ml['vel'][m].astype(np.float64),
-                 mult=ml['mult'][m].astype(np.float64), pid=ml['pid'][m],
-                 dens=ml['density'][m].astype(np.float64), sigv=ml['vel_disp'][m].astype(np.float64))
-        runs.append(X)
-        if verbose:
-            print(f"{tag}: step {step}, z={zs:.5f}")
-    LA, LB = runs
-    NA, NB = len(LA['mult']), len(LB['mult'])
-    if verbose:
-        print(f"\nMAPs with mult >= {mult_min}:  old {NA},  fast-directs {NB},  difference (old - fast-directs) = "
-              f"{NA - NB} ({(NA - NB) / NA:+.4%} of old)")
-        mbins = [mult_min, 30, 50, 100, 300, 1000, 1e4, np.inf]
-        ca, cb = np.histogram(LA['mult'], mbins)[0], np.histogram(LB['mult'], mbins)[0]
-        print(f"{'multiplicity':>16s} {'old':>10s} {'fast-directs':>13s} {'old - fd':>10s}")
-        for lo, hi, a, b in zip(mbins[:-1], mbins[1:], ca, cb):
-            print(f"{f'[{lo:g}, {hi:g})':>16s} {a:10d} {b:13d} {a - b:10d}")
-
-    # histories; rows are aligned with LA/LB
-    H = []
-    for X in (LA, LB):
-        h = read_maplog_histories(X['sdir'], X['step'], select=X.pop('sel'), n_back=n_lookback, nworkers=nworkers,
-                                  minor_frac=minor_frac)
-        assert len(h['kind']) == len(X['mult'])
-        assert np.array_equal(h['pos'][:, 0].astype(np.float64), X['pos']), f"{X['tag']}: history rows not aligned"
-        h = dict(pos=h['pos'], vel=h['vel'], mult=h['mult'], epoch=h['epoch'], kind=h['kind'],
-                 truncated=h['truncated'], n_minor=h['n_minor'])
-        H.append(h)
-        if verbose:
-            nep = (h['kind'] == 3).sum(1)
-            print(f"{X['tag']}: epochs since last {'major ' if minor_frac else ''}merger (incl. current, capped at "
-                  f"{n_lookback + 1}): p10/50/90 = {np.percentile(nep, [10, 50, 90]).tolist()}; cut off at n_lookback: "
-                  f"{h['truncated'].mean():.1%}" + (f"; walked through >=1 minor merger: {(h['n_minor'] > 0).mean():.1%}"
-                                                   if minor_frac else ""))
-
-    pA = (LA['pos'] + L / 2) % L;  pA[pA >= L] = 0.                 # KD-tree coordinates in [0, L)
-    pB = (LB['pos'] + L / 2) % L;  pB[pB >= L] = 0.
-    ippd = int(round(float(maplog['header']['NP']) ** (1 / 3)))
-    return dict(L=L, cpd=int(maplog['header'].get('CPD', 0)), mult_min=mult_min, z_cmp=z_cmp, n_lookback=n_lookback,
-                minor_frac=minor_frac, NP=float(maplog['header']['NP']), NA=NA, NB=NB, LA=LA, LB=LB,
-                HA=H[0], HB=H[1], pA=pA, pB=pB, ippd=ippd)
+    runs = [prepare_run(ml, sdir, z_cmp, mult_min, n_lookback, minor_frac, nworkers, tag, verbose)
+            for ml, sdir, tag in ((maplog, sim, 'old'), (maplog2, sim2, 'fast-directs'))]
+    return combine_runs(*runs, maplog['header'], z_cmp, mult_min, n_lookback, minor_frac, verbose=verbose)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -268,7 +279,7 @@ def auto_mult_thresh(ctx, n_bins=20, n_per_bin=1000):
 
 def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link_scale=1.0, walk_growth=1.5,
           n_min_common=2, trajectory_walks=1, tier_rule='1x1', final_bin=None, mass_factor=4.5, so_delta=200.,
-          verbose=True):
+          tier_by='mult', verbose=True):
     """Trajectory walk(s) over the multiplicity tiers (see the module docstring).
 
     Tier k of a walk takes the still-unmatched MAPs with multiplicity >= the k-th threshold (a final tier takes every
@@ -293,6 +304,11 @@ def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link
     mass_factor, so_delta : 'size' mode only: the halo-radius model (4.5 and 200, as in the group finder)
     n_min_common  : a pair needs at least this many common epochs (current epoch included)
     tier_rule     : '1x1' (default) accepts only 1x1 components, 'mutual' mutually-best pairs
+    tier_by       : 'mult' (default): tier k takes the MAPs of BOTH runs with multiplicity >= the k-th threshold.
+                    'rank': the thresholds are applied to run A, and run B gets its own threshold for each tier at
+                    the same COUNT (the multiplicity of B's N-th largest MAP, N the number of A's MAPs above A's
+                    threshold), so a tier holds the same top-N of each run. Use it when the runs' multiplicities differ
+                    systematically (e.g. a MAP-parameter variation), so a MAP's counterpart is in the same tier.
     final_bin     : dict of settings for the final all-remaining bin only, which is huge and mostly small MAPs and so
                     may need different treatment. Keys (all optional, default the general value): 'd_pass1'
                     (fixed mode) / 'link_scale' (size mode; first-walk value, grown like the rest), 'n_min_common',
@@ -311,6 +327,14 @@ def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link
         mult_thresh = auto_mult_thresh(ctx, n_bins, n_per_bin)
     thr = list(mult_thresh) + [ctx['mult_min']]
     nt = len(thr)
+    if tier_by == 'mult':
+        thrB = thr
+    elif tier_by == 'rank':
+        mB = np.sort(LB['mult'])[::-1]
+        nA_k = [int((LA['mult'] >= t).sum()) for t in thr[:-1]]
+        thrB = [float(mB[min(max(n, 1), len(mB)) - 1]) for n in nA_k] + [ctx['mult_min']]
+    else:
+        raise ValueError("tier_by must be 'mult' or 'rank'")
     sized = isinstance(d_pass1, str)
     if sized and d_pass1 != 'size':
         raise ValueError("d_pass1 must be 'size', None or a distance in kpc/h")
@@ -360,7 +384,7 @@ def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link
             rule = fb.get('tier_rule', tier_rule) if last else tier_rule
             cut = d1s[k] * grow
             eA = np.flatnonzero(~matchedA & (LA['mult'] >= thr[k]))
-            eB = np.flatnonzero(~matchedB & (LB['mult'] >= thr[k]))
+            eB = np.flatnonzero(~matchedB & (LB['mult'] >= thrB[k]))
             # RMS over n <= nl+1 epochs >= |dx_now| / sqrt(n), so these candidate radii miss nothing
             if sized:
                 I, J = _candidates_sized(ctx, eA, eB, cut * RA[eA] * np.sqrt(nl + 1) / 1e3,
@@ -383,7 +407,7 @@ def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link
                               p99=float(np.percentile(dn[acc], 99)) if len(a1) else np.nan,
                               # large MAPs should always have a counterpart: still unmatched above this threshold
                               left_A=int((~matchedA & (LA['mult'] >= thr[k])).sum()),
-                              left_B=int((~matchedB & (LB['mult'] >= thr[k])).sum())))
+                              left_B=int((~matchedB & (LB['mult'] >= thrB[k])).sum())))
         if verbose:
             wi = [t for t in tiers if t['walk'] == w]
             rs = repr(tier_rule) + (", final bin skipped" if fb.get('skip') else
@@ -403,10 +427,10 @@ def match(ctx, mult_thresh=None, n_bins=20, n_per_bin=1000, d_pass1='size', link
     res = dict(outA=outA, outB=outB, tier_A=tierA, tier_B=tierB, walk_A=walkA, walk_B=walkB, tier_labels=tier_labels,
                mp_ia=mp_ia, mp_ib=mp_ib, mp_walk=mp_walk, mp_tier=mp_tier, mp_dist=mp_dist, mp_dx=dx,
                mp_dv=LB['vel'][mp_ib] - LA['vel'][mp_ia], mp_dmf=(LB['mult'][mp_ib] - LA['mult'][mp_ia]) / LA['mult'][mp_ia],
-               tiers=tiers, mult_thresh=thr, n_loops=nt,
+               tiers=tiers, mult_thresh=thr, mult_thresh_B=thrB, n_loops=nt,
                params=dict(d_pass1=d_pass1, link_scale=link_scale, walk_growth=walk_growth, mass_factor=mass_factor,
                            so_delta=so_delta, n_min_common=n_min_common, trajectory_walks=trajectory_walks,
-                           tier_rule=tier_rule, final_bin=fb))
+                           tier_rule=tier_rule, final_bin=fb, tier_by=tier_by))
     if verbose:
         print("\n" + "\n".join(f"{tag}: " + ", ".join(f"{n} {np.mean(o == i):.3%}" for i, n in enumerate(OUTCOME_NAMES))
                                for tag, o in ((nmA, outA), (nmB, outB))))

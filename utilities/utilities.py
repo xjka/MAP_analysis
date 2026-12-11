@@ -3,14 +3,16 @@ import multiprocessing
 import hashlib
 import pickle
 from glob import glob
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import partial
+from contextlib import ExitStack
 from dataclasses import dataclass
 import numpy as np
 from pathlib import Path
 import re
 import random
 import time
+import warnings
 
 #matplotlib
 import matplotlib.pyplot as plt
@@ -25,7 +27,7 @@ from scipy.stats import gaussian_kde
 from scipy.optimize import minimize_scalar, curve_fit
 
 #pycorr
-from pycorr import TwoPointCorrelationFunction
+from pycorr import TwoPointCorrelationFunction, BoxSubsampler
 from pycorr import project_to_multipoles
 from pycorr import project_to_wp
 
@@ -256,10 +258,22 @@ def _read_one_maplog_file(f, load_keys, keys, node_bits, compute_pids, timesteps
     return result
 
 
+def _mem_available_gb():
+    """The node's MemAvailable in GB (nan if /proc/meminfo is unreadable)."""
+    try:
+        with open('/proc/meminfo') as fh:
+            for line in fh:
+                if line.startswith('MemAvailable:'):
+                    return int(line.split()[1]) / 1e6      # kB -> GB
+    except OSError:
+        pass
+    return float('nan')
+
+
 def read_maplog_dir(mdir, node_type='timeslice', compute_pids=False,
                     keys = ['pos', 'vel', 'mult', 'control', 'timestep', 'node_type',
                             'density', 'vel_disp', 'rel_vel', 'rel_vel_healpix'],
-                    nworkers=16, redshifts=None):
+                    nworkers=16, redshifts=None, progress=False):
     """Read a directory's MapLog ASDF files into one dict of head-node
     arrays for one node modality.
 
@@ -359,6 +373,12 @@ def read_maplog_dir(mdir, node_type='timeslice', compute_pids=False,
         to raising it past however many cores you have available, and
         raising it on a *shared* node (e.g. a login node) risks starving
         other users.
+
+    progress : bool
+        Default False (silent). If True, print a line roughly every 10% of files: files done, elapsed time and ETA,
+        GB of results accumulated so far, and the node's free memory (MemAvailable).
+        The final concatenation briefly needs about as much again as the
+        accumulated GB.
     """
 
     if node_type not in _NODE_TYPE_BITS:
@@ -380,7 +400,8 @@ def read_maplog_dir(mdir, node_type='timeslice', compute_pids=False,
         worker_keys = worker_keys + ['timestep']
     load_keys = worker_keys + (['control'] if 'control' not in worker_keys else [])
     if compute_pids:
-        load_keys = load_keys + ['pid', 'length']
+        # the dominant-Formation walk (dominant_formation_pid) also needs node_type
+        load_keys = load_keys + ['pid', 'length'] + (['node_type'] if 'node_type' not in load_keys else [])
 
     s = str(Path(mdir) / Path("maplogs/*/maplog_z*_*.asdf"))
     files = sorted(glob(s))
@@ -413,12 +434,22 @@ def read_maplog_dir(mdir, node_type='timeslice', compute_pids=False,
     # in this process, which starts blosc2's thread pool, and a fork()ed worker
     # inherits that pool's state without its threads -- its first blosc2
     # decompress then waits forever on a condvar (hung jobs 9040160, 9044870).
+    results = [None] * len(files)
+    t0, held, every = time.time(), 0, max(1, len(files) // 10)
     with ProcessPoolExecutor(max_workers=nworkers,
                              mp_context=multiprocessing.get_context("forkserver")) as ex:
-        # .map preserves input order regardless of completion order, so
-        # results[0] is always files[0] -- matters below, since the header
-        # and step -> redshift table are only ever taken from the first file.
-        results = list(ex.map(worker, files))
+        # as_completed (not ex.map) so progress can be reported as files finish; each
+        # result goes back into its file's slot, so results[0] is still files[0] -- matters
+        # below, since the header and step -> redshift table come from the first file.
+        futures = {ex.submit(worker, f): i for i, f in enumerate(files)}
+        for ndone, fut in enumerate(as_completed(futures), 1):
+            r = results[futures[fut]] = fut.result()
+            held += sum(v.nbytes for v in r.values() if isinstance(v, np.ndarray))
+            if progress and (ndone % every == 0 or ndone == len(files)):
+                el = time.time() - t0
+                print(f'  {Path(mdir).name}: {ndone}/{len(files)} files, {el:.0f}s elapsed, '
+                      f'~{el / ndone * (len(files) - ndone):.0f}s left, {held / 1e9:.1f} GB held, '
+                      f'{_mem_available_gb():.0f} GB free', flush=True)
 
     # step -> redshift: step_to_z[n] is the redshift at FullStepNumber==n. A
     # node's `timestep` is stamped with WriteState.FullStepNumber when the
@@ -429,8 +460,17 @@ def read_maplog_dir(mdir, node_type='timeslice', compute_pids=False,
     step_to_z = np.asarray(header['Step_to_Z'])
     timesteps = np.unique(results[0]['timestep']).astype(np.int64)
 
-    maplog = {key: np.concatenate([r[key] for r in results], axis=0)
-              for key in all_keys}
+    # One key at a time, dropping that key's per-file pieces right after its
+    # concatenation: only one key ever exists twice (pieces + contiguous copy), so the
+    # peak is ~ results + the largest key (pos) rather than 2x results.
+    maplog = {}
+    for key in all_keys:
+        maplog[key] = np.concatenate([r[key] for r in results], axis=0)
+        for r in results:
+            del r[key]
+    # frees anything read only internally (e.g. 'timestep' when not in keys); the
+    # Futures hold their result dicts too, so they have to go as well
+    del results, futures, fut, r
     maplog['step'] = timesteps.astype(np.int32)
     maplog['redshift'] = step_to_z[timesteps - 1].astype(np.float32)
 
@@ -720,6 +760,26 @@ def read_subsample_dir(sdir, z_desired=0.2, subsample_type='P8', keys=None):
     
     return subsample
 
+def resolve_save(save, str_identifier=''):
+    """Normalise a plotting function's ``save`` argument.
+
+    ``save`` may be a bool or a string; a string means "save, with this
+    identifier" and is used as ``str_identifier`` (appended to it if one is
+    given too). Returns ``(save: bool, str_identifier: str)``.
+    """
+    if isinstance(save, str):
+        return True, (f'{str_identifier}_{save}' if str_identifier else save)
+    return bool(save), str_identifier or ''
+
+
+def save_figure(fig, name, str_identifier='', directory='../Images'):
+    """Save ``fig`` as ``{directory}/{name}[_{str_identifier}].png`` (tight bbox, transparent)."""
+    path = Path(directory) / (name + (f'_{str_identifier}' if str_identifier else '') + '.png')
+    fig.savefig(path, bbox_inches='tight', transparent=True)
+    print(f'saved {path}')
+    return path
+
+
 def rel_vel_healpix_to_vector(healpix_index, rel_vel):
     """Reconstruct the MAP relative-velocity vector from its ``rel_vel_healpix``
     direction and ``rel_vel`` magnitude.
@@ -754,10 +814,199 @@ def load_tng_subhalos(basePath, snapno, fields=['SubhaloMassType','SubhaloFlag',
             
     return tng_subhalos
 
+
+def _tng_matching_file(hydro_path, dark_path):
+    """Path of the hydro->Dark ``subhalo_matching_to_dark.hdf5`` supplementary
+    catalog, looked for in either run's ``postprocessing/`` directory."""
+    for base in (hydro_path, dark_path):
+        f = Path(base).parent / 'postprocessing' / 'subhalo_matching_to_dark.hdf5'
+        if f.is_file():
+            return f
+    raise FileNotFoundError(f"subhalo_matching_to_dark.hdf5 not found in the postprocessing/ "
+                            f"directory of {hydro_path} or {dark_path}")
+
+
+def load_tng_matched_to_dark(hydro_path, dark_path, snapno, abundance, verbose=True):
+    """Stellar-mass-selected TNG galaxies with both their hydro and their DMO positions.
+
+    Selection is exactly the hydro one (``SubhaloFlag``-cleaned subhalos above
+    the stellar-mass threshold for ``abundance``); each selected galaxy is then
+    looked up in the Dark run with the bijective ``SubhaloIndexDark_LHaloTree``
+    match. (The SubLink match is complete but many-to-one: satellites whose dark
+    counterpart has merged are pointed at the surviving host, which would stack
+    them on the host centre and fake small-scale pairs.) Galaxies with no match
+    are dropped from *both* position sets, so the two differ only in where the
+    same objects sit. Dropped galaxies are mostly satellites, so the matched
+    set's xi is not the full-sample TNG xi; compare its two position sets to
+    each other.
+
+    Returns dict(pos_hydro, pos_dark [Mpc/h], boxsize [astropy Mpc], n_sel,
+    n_matched, fsat_sel, fsat_matched).
+    """
+    star_type = il.snapshot.partTypeNum('star')
+    sub = il.groupcat.loadSubhalos(hydro_path, snapno,
+                                   fields=['SubhaloMassType', 'SubhaloFlag', 'SubhaloPos'])
+    first = il.groupcat.loadHalos(hydro_path, snapno, fields=['GroupFirstSub'])
+    boxsize = il.groupcat.loadHeader(hydro_path, snapno)['BoxSize'] / 1e3 * u.Mpc
+    dark_box = il.groupcat.loadHeader(dark_path, snapno)['BoxSize'] / 1e3 * u.Mpc
+    if not np.isclose(boxsize.value, dark_box.value):
+        raise ValueError(f"hydro/dark box sizes differ: {boxsize} vs {dark_box}")
+
+    # unflagged (non-cosmological) subhalos can't be selected; indices stay
+    # aligned with the matching catalog, which is indexed by hydro subhalo id
+    m = np.where(sub['SubhaloFlag'].astype(bool), sub['SubhaloMassType'][:, star_type], 0.0)
+    thresh = get_threshold(m, boxsize, guess=1e-3, abundance=abundance)[0]
+    sel = np.flatnonzero(m >= thresh)
+
+    with h5.File(_tng_matching_file(hydro_path, dark_path), 'r') as f:
+        idx_dark = f[f'Snapshot_{snapno}/SubhaloIndexDark_LHaloTree'][:][sel]
+    ok = idx_dark >= 0
+
+    is_cen = np.zeros(len(m), bool)
+    is_cen[first[first >= 0]] = True
+    pos_dark_all = il.groupcat.loadSubhalos(dark_path, snapno, fields=['SubhaloPos'])
+    out = dict(pos_hydro=sub['SubhaloPos'][sel[ok]] / 1e3,
+               pos_dark=pos_dark_all[idx_dark[ok]] / 1e3,
+               boxsize=boxsize, n_sel=len(sel), n_matched=int(ok.sum()),
+               fsat_sel=float(1 - is_cen[sel].mean()),
+               fsat_matched=float(1 - is_cen[sel[ok]].mean()))
+    if verbose:
+        print(f"[TNG matched] snap {snapno}: {out['n_matched']}/{out['n_sel']} stellar-mass-selected "
+              f"galaxies have a Dark match (LHaloTree); satellite fraction "
+              f"{out['fsat_sel']:.3f} -> {out['fsat_matched']:.3f}")
+    return out
+
+
+def _sublink_tree_files(basePath):
+    """SubLink ``tree_extended.<N>.hdf5`` chunks of the run at ``basePath``
+    (its ``../postprocessing/trees/SubLink/``), in chunk order -- the order in
+    which the global ``RowNum`` of the offsets files counts rows."""
+    tdir = Path(basePath).parent / 'postprocessing' / 'trees' / 'SubLink'
+    files = sorted(tdir.glob('tree_extended.*.hdf5'), key=lambda p: int(p.name.split('.')[1]))
+    if not files:
+        raise FileNotFoundError(f"no SubLink tree_extended.*.hdf5 files in {tdir}")
+    nums = [int(p.name.split('.')[1]) for p in files]
+    if nums != list(range(len(nums))):
+        raise FileNotFoundError(f"SubLink chunks in {tdir} are not contiguous from 0: {nums}")
+    return files
+
+
+def tng_peak_quantities(basePath, snapnos, cache=True, verbose=True):
+    """Peak bound mass and peak Vmax along each subhalo's SubLink main branch.
+
+    For every subhalo of the group catalog at each snapshot in ``snapnos``,
+    takes the maximum of ``SubhaloMass`` (Mpeak, 1e10 Msun/h) and of
+    ``SubhaloVmax`` (Vpeak, km/s) over its main progenitor branch, from that
+    snapshot back to its first progenitor (later snapshots are never used).
+    Satellites keep the values they had before being stripped, which current
+    ``SubhaloMass``/``SubhaloVmax`` do not, so this is the DMO stand-in for a
+    galaxy selection.
+
+    SubLink stores each tree depth-first, so a subhalo's main branch is the
+    contiguous block of rows from its own row (``RowNum`` in the offsets file)
+    to ``RowNum + MainLeafProgenitorID - SubhaloID``. Subhalos not in the trees
+    (``RowNum = -1``) get their current values. Every subhalo's tree row is
+    checked to hold that snapshot and Subfind index.
+
+    Returns {snapno: dict(Mpeak, Vpeak, M, Vmax, snap_Mpeak, snap_Vpeak)}, arrays
+    indexed by Subfind subhalo index. Cached per snapshot as
+    ``<run>/postprocessing/peak_quantities_<snap>.npz``.
+    """
+    snapnos = [int(s) for s in np.atleast_1d(snapnos)]
+    pp = Path(basePath).parent / 'postprocessing'
+    out, todo = {}, []
+    for sn in snapnos:
+        f = pp / f'peak_quantities_{sn:03d}.npz'
+        if cache and f.is_file():
+            out[sn] = dict(np.load(f))
+        else:
+            todo.append(sn)
+    if not todo:
+        return out
+
+    files = _sublink_tree_files(basePath)
+    with ExitStack() as stack:
+        hs = [stack.enter_context(h5.File(f, 'r')) for f in files]
+        nrows = np.array([h['SubhaloID'].shape[0] for h in hs])
+    file_start = np.concatenate([[0], np.cumsum(nrows)])
+
+    state = {}
+    for sn in todo:
+        sub = il.groupcat.loadSubhalos(basePath, sn, fields=['SubhaloMass', 'SubhaloVmax'])
+        with h5.File(pp / 'offsets' / f'offsets_{sn:03d}.hdf5', 'r') as f:
+            rownum = f['Subhalo/SubLink/RowNum'][:]
+        if len(rownum) != len(sub['SubhaloMass']):
+            raise ValueError(f"snap {sn}: offsets have {len(rownum)} subhalos, "
+                             f"group catalog {len(sub['SubhaloMass'])}")
+        if rownum.max() >= file_start[-1]:
+            raise ValueError(f"snap {sn}: RowNum up to {rownum.max()} but the trees have "
+                             f"{file_start[-1]} rows -- incomplete download?")
+        state[sn] = dict(rownum=rownum,
+                         M=sub['SubhaloMass'].astype(np.float32),
+                         Vmax=sub['SubhaloVmax'].astype(np.float32),
+                         Mpeak=sub['SubhaloMass'].astype(np.float32),
+                         Vpeak=sub['SubhaloVmax'].astype(np.float32),
+                         snap_Mpeak=np.full(len(rownum), sn, np.int16),
+                         snap_Vpeak=np.full(len(rownum), sn, np.int16))
+
+    for i, f in enumerate(files):
+        lo, hi = file_start[i], file_start[i + 1]
+        with h5.File(f, 'r') as h:
+            cols = None
+            for sn in todo:
+                st = state[sn]
+                in_file = np.flatnonzero((st['rownum'] >= lo) & (st['rownum'] < hi))
+                if not in_file.size:
+                    continue
+                if cols is None:   # read lazily: one read per chunk serves every snapshot
+                    cols = {k: h[k][:] for k in ('SubhaloID', 'MainLeafProgenitorID', 'SnapNum',
+                                                 'SubfindID', 'SubhaloMass', 'SubhaloVmax')}
+                start = st['rownum'][in_file] - lo
+                if not (np.all(cols['SnapNum'][start] == sn)
+                        and np.all(cols['SubfindID'][start] == in_file)):
+                    raise ValueError(f"{f.name}: RowNum does not point at snap {sn} / its own "
+                                     f"SubfindID -- trees and offsets are out of sync")
+                length = cols['MainLeafProgenitorID'][start] - cols['SubhaloID'][start] + 1
+                # branch rows, concatenated; branches of distinct subhalos at
+                # one snapshot are disjoint, so this is at most the chunk size
+                seg = np.concatenate([[0], np.cumsum(length)[:-1]])
+                rows = np.repeat(start - seg, length) + np.arange(length.sum())
+                for val, peak, psnap in (('SubhaloMass', 'Mpeak', 'snap_Mpeak'),
+                                         ('SubhaloVmax', 'Vpeak', 'snap_Vpeak')):
+                    v = cols[val][rows]
+                    st[peak][in_file] = np.maximum.reduceat(v, seg)
+                    # snapshot of the peak: first row in each branch attaining it
+                    hit = v == np.repeat(st[peak][in_file], length)
+                    first = np.minimum.reduceat(np.where(hit, np.arange(len(v)), len(v)), seg)
+                    st[psnap][in_file] = cols['SnapNum'][rows[first]]
+        if verbose:
+            print(f"[peak] {f.name} done ({i + 1}/{len(files)})", flush=True)
+
+    for sn in todo:
+        res = {k: v for k, v in state[sn].items() if k != 'rownum'}
+        if cache:
+            np.savez(pp / f'peak_quantities_{sn:03d}.npz', **res)
+        out[sn] = res
+    return out
+
+
 def get_xi(pos, edges, BoxSize, pos2=[], mode='s', max_p=1e7,nthreads=26, args={'los':'z'},
-           weights=None, weights2=None):
+           weights=None, weights2=None, jackknife=None, jackknife_shift=0.):
     """Pair counts / correlation function of ``pos`` (auto) or ``pos`` x ``pos2`` (cross) as a pycorr object. Optional
-    ``weights`` / ``weights2``: one weight per point of ``pos`` / ``pos2`` (kept aligned through the ``max_p`` subsampling)."""
+    ``weights`` / ``weights2``: one weight per point of ``pos`` / ``pos2`` (kept aligned through the ``max_p`` subsampling).
+
+    ``jackknife``: split the periodic box into sub-cubes for jackknife errors -- an int (total number of cubes, e.g.
+    64) or a 3-tuple of divisions along x, y, z (e.g. ``(4, 4, 4)``: 64 cubes of side BoxSize/4). Every point (after the
+    ``max_p`` subsampling) is labelled with its cube; the pairs are counted once, split by cube pair, and the returned
+    pycorr jackknife estimator gives ``.cov()`` (the jackknife covariance across bins, which already includes the
+    shot noise) and ``.realization(i)`` (xi with cube ``i`` left out). Use ``xi_error`` for the per-bin error. Note
+    its ``get_corr(return_sep=False)`` returns ``(xi, cov)``; pass ``return_cov=False`` to get xi alone (that works
+    for the non-jackknife result too).
+
+    ``jackknife_shift``: added to every position (mod BoxSize) before it is labelled with its cube -- only the labels,
+    not xi. Abacus boxes are centred on 0 while TNG's run from 0 to BoxSize, so Abacus positions need
+    ``BoxSize / 2`` for cube ``i`` to be the same region in both and their ratio to be taken cube by cube
+    (``get_map_xi`` / ``get_map_matter_xi`` pass it)."""
     #pos1
     w1 = None if weights is None else np.asarray(weights, dtype=np.float64)
     if w1 is not None:
@@ -787,13 +1036,54 @@ def get_xi(pos, edges, BoxSize, pos2=[], mode='s', max_p=1e7,nthreads=26, args={
         pos2_c = None
         w2 = None
 
+    # jackknife: label every (subsampled) point with its sub-cube of the box
+    s1 = s2 = None
+    if jackknife is not None:
+        L = BoxSize.value
+        sub = BoxSubsampler(boxsize=L, boxcenter=L / 2, nsamples=jackknife, position_type='pos', wrap=True)
+        s1 = sub.label((pos_c + jackknife_shift) % L)
+        s2 = sub.label((pos2_c + jackknife_shift) % L) if pos2_c is not None else None
+
     #correlation function
     xi = TwoPointCorrelationFunction(mode, edges, data_positions1=pos_c, data_positions2=pos2_c, position_type='pos',\
                                  data_weights1=w1, data_weights2=w2,\
+                                 data_samples1=s1, data_samples2=s2,\
                                  bin_type='custom',estimator='natural',los=args['los'],\
                                  boxsize=BoxSize.value, compute_sepsavg=False, engine='corrfunc',\
                                  nthreads=nthreads)
     return xi
+
+
+def _xi_result(twopt, boxsize, weighted=False):
+    """``(xi, err, jk)`` from a ``get_xi`` result.
+
+    Without jackknife: ``err`` is the pair-count shot noise (``xi_poisson``) and
+    ``jk`` is None. With jackknife: ``err`` is the jackknife error and ``jk`` is
+    ``dict(reals=<n_regions x n_bins leave-one-out xi>, box=<box side>)``, which
+    ``_xi_plot_values`` uses to take ratios region by region.
+    """
+    xi = twopt.get_corr(return_sep=False, return_cov=False)
+    n = getattr(twopt, 'nrealizations', 0)
+    if not n:
+        return xi, xi_poisson(twopt, xi, weighted=weighted), None
+    # only the cubes holding at least one object have a realization (a sparse sample can
+    # leave some empty), so iterate over pycorr's labels rather than range(n)
+    labels = np.asarray(twopt.realizations)
+    reals = np.array([twopt.realization(i).get_corr(return_sep=False, return_cov=False)
+                      for i in labels])
+    err = np.sqrt((n - 1) / n * ((reals - reals.mean(0)) ** 2).sum(0))
+    return xi, err, dict(reals=reals, labels=labels, box=float(np.atleast_1d(boxsize)[0]))
+
+
+def xi_error(twopt, xi=None, weighted=False):
+    """Per-bin error on ``xi`` from a ``get_xi`` result: sqrt(diag) of the jackknife covariance if it was computed
+    with ``jackknife`` (that variance already includes the shot noise -- don't add ``xi_poisson`` on top), else the
+    pair-count shot noise (``xi_poisson``)."""
+    if hasattr(twopt, 'cov') and getattr(twopt, 'nrealizations', 0):
+        return np.sqrt(np.diag(twopt.cov()))
+    if xi is None:
+        xi = twopt.get_corr(return_sep=False, return_cov=False)
+    return xi_poisson(twopt, xi, weighted=weighted)
 
 
 def xi_poisson(twopt, xi, weighted=False):
@@ -1122,7 +1412,7 @@ def map_step_for_redshift(maplog, z):
 
 
 def get_map_xi(maplog, timestep, r_edges, abundance=5.01e-3, mult_thresh=None,
-               max_p=np.inf, nthreads=26, weighted=False):
+               max_p=np.inf, nthreads=26, weighted=False, jackknife=None):
     """MAP correlation function for one maplog at one timeslice timestep.
 
     Selects the timeslice nodes (control == 4*timestep + 3), abundance-thresholds
@@ -1138,6 +1428,9 @@ def get_map_xi(maplog, timestep, r_edges, abundance=5.01e-3, mult_thresh=None,
     ``weighted``: if True, weight each MAP by its multiplicity (``maplog['mult']``). The abundance threshold is unchanged
     (it counts MAPs, not weight); the correlation function is the weighted one and ``poisson`` is
     ``xi_poisson(..., weighted=True)``.
+
+    ``jackknife``: sub-cube divisions (see ``get_xi``). Then returns ``(xi, err, jk)`` instead, with ``err``
+    the jackknife error and ``jk`` the leave-one-out realizations (see ``_xi_result``).
     """
     BoxSize   = maplog['header']['BoxSize'] * u.Mpc
     timeslice = maplog['control'] == int(timestep) * 4 + 3
@@ -1145,14 +1438,19 @@ def get_map_xi(maplog, timestep, r_edges, abundance=5.01e-3, mult_thresh=None,
                 get_threshold(maplog['mult'][timeslice], BoxSize, guess=1e1, abundance=abundance)
     msk       = timeslice & (maplog['mult'] >= thresh)
     w         = maplog['mult'][msk] if weighted else None
-    twopt     = get_xi(maplog['pos'][msk, :], r_edges, BoxSize, max_p=max_p, nthreads=nthreads, weights=w)
+    # Abacus box centred on 0: label jackknife cubes in TNG's [0, BoxSize) frame
+    twopt     = get_xi(maplog['pos'][msk, :], r_edges, BoxSize, max_p=max_p, nthreads=nthreads, weights=w,
+                       jackknife=jackknife, jackknife_shift=BoxSize.value / 2)
+    if jackknife is not None:
+        return _xi_result(twopt, BoxSize.value, weighted=weighted)
     xi        = twopt.get_corr(return_sep=False)
     poisson   = xi_poisson(twopt, xi, weighted=weighted)
     return xi, poisson
 
 
 def get_map_xi_cached(maplog, cache_key, timestep, r_edges, cache_dir, abundance=5.01e-3,
-                      mult_thresh=None, max_p=np.inf, nthreads=26, force=False, verbose=True):
+                      mult_thresh=None, max_p=np.inf, nthreads=26, force=False, verbose=True,
+                      jackknife=None):
     """Cached wrapper around ``get_map_xi``: skip (directory, timestep) pairs
     whose correlation function was already computed.
 
@@ -1186,9 +1484,13 @@ def get_map_xi_cached(maplog, cache_key, timestep, r_edges, cache_dir, abundance
     maplog, timestep, r_edges, abundance, mult_thresh, max_p, nthreads :
         Passed through to ``get_map_xi``.
 
+    jackknife :
+        Passed to ``get_map_xi``; adds ``_j<divisions>`` to the cache name (names
+        without it are unchanged) and caches the leave-one-out realizations too.
+
     Returns
     -------
-    (xi, poisson)
+    (xi, poisson), or (xi, err, jk) with ``jackknife``
         Same as ``get_map_xi``.
     """
     cache_dir  = Path(cache_dir)
@@ -1196,27 +1498,36 @@ def get_map_xi_cached(maplog, cache_key, timestep, r_edges, cache_dir, abundance
     edges_hash = hashlib.sha1(r_edges.tobytes()).hexdigest()[:8]
     thresh_str = 'auto' if mult_thresh is None else '{:.6g}'.format(mult_thresh)
     max_p_str  = 'inf' if not np.isfinite(max_p) else '{:.4e}'.format(max_p)
-    cache_path = cache_dir / 'xi_{}_t{:d}_n{:.4e}_m{}_p{}_r{}.npz'.format(
-        cache_key, int(timestep), abundance, thresh_str, max_p_str, edges_hash)
+    jk_str     = '' if jackknife is None else '_j' + 'x'.join(str(int(k)) for k in np.atleast_1d(jackknife))
+    cache_path = cache_dir / 'xi_{}_t{:d}_n{:.4e}_m{}_p{}_r{}{}.npz'.format(
+        cache_key, int(timestep), abundance, thresh_str, max_p_str, edges_hash, jk_str)
 
     if not force and cache_path.is_file():
         if verbose:
             print(f'    [cache hit] {cache_path.name}')
         d = np.load(cache_path)
-        return d['xi'], d['poisson']
+        if jackknife is None:
+            return d['xi'], d['poisson']
+        jk = dict(reals=d['jk_reals'], box=float(d['jk_box']))
+        if 'jk_labels' in d:                 # cached before 2026-12-02: no labels
+            jk['labels'] = d['jk_labels']
+        return d['xi'], d['poisson'], jk
 
     if verbose:
         print(f'    [computing] {cache_path.name}')
-    xi, poisson = get_map_xi(maplog, timestep, r_edges, abundance=abundance,
-                             mult_thresh=mult_thresh, max_p=max_p, nthreads=nthreads)
+    res = get_map_xi(maplog, timestep, r_edges, abundance=abundance,
+                     mult_thresh=mult_thresh, max_p=max_p, nthreads=nthreads, jackknife=jackknife)
+    xi, poisson = res[0], res[1]
+    extra = {} if jackknife is None else dict(jk_reals=res[2]['reals'], jk_box=res[2]['box'],
+                                                jk_labels=res[2]['labels'])
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = cache_path.with_name(cache_path.name + '.tmp')
     with open(tmp_path, 'wb') as fh:
-        np.savez(fh, xi=xi, poisson=poisson)
+        np.savez(fh, xi=xi, poisson=poisson, **extra)
     tmp_path.rename(cache_path)
 
-    return xi, poisson
+    return res
 
 
 def plot_map_xi_zevolution(maplog, redshifts=(5, 4, 2, 0.2), rmin=2e-2, rmax=40.0,
@@ -1382,7 +1693,7 @@ def get_map_large_small_cross_xi(maplog, timestep, r_edges, abundance, min_mult=
 
 
 def get_map_matter_xi(sdir, z_req, r_edges, abundance=5.01e-3, max_p=np.inf,
-                       nthreads=26, subsample_type='P8'):
+                       nthreads=26, subsample_type='P8', jackknife=None):
     """MAP x matter cross-correlation for one subsample directory at one redshift.
 
     Reads the fair particle subsample nearest ``z_req`` via ``read_subsample_dir``,
@@ -1391,7 +1702,8 @@ def get_map_matter_xi(sdir, z_req, r_edges, abundance=5.01e-3, max_p=np.inf,
     unbiased fair sample of all particles, used as the matter-field tracer) with
     ``get_xi``. Drawing both MAP and matter positions from the same fair subsample
     keeps their selection functions consistent. Returns ``(xi, poisson)`` on the
-    bin centers implied by ``r_edges``.
+    bin centers implied by ``r_edges``; with ``jackknife`` (see ``get_xi``),
+    ``(xi, err, jk)`` as for ``get_map_xi``.
     """
     subsample = read_subsample_dir(sdir, z_desired=z_req, subsample_type=subsample_type,
                                    keys=['pos', 'is_map', 'mult'])
@@ -1399,8 +1711,12 @@ def get_map_matter_xi(sdir, z_req, r_edges, abundance=5.01e-3, max_p=np.inf,
     is_map    = subsample['is_map']
     thresh    = get_threshold(subsample['mult'][is_map], BoxSize, guess=1e1, abundance=abundance)
     msk       = is_map & (subsample['mult'] >= thresh)
+    # Abacus box centred on 0: label jackknife cubes in TNG's [0, BoxSize) frame
     twopt     = get_xi(subsample['pos'][msk, :], r_edges, BoxSize, pos2=subsample['pos'],
-                       max_p=max_p, nthreads=nthreads)
+                       max_p=max_p, nthreads=nthreads, jackknife=jackknife,
+                       jackknife_shift=BoxSize.value / 2)
+    if jackknife is not None:
+        return _xi_result(twopt, BoxSize.value if hasattr(BoxSize, 'value') else BoxSize)
     xi        = twopt.get_corr(return_sep=False)
     poisson   = np.sqrt(twopt.D1D2.wcounts) / twopt.R1R2.wcounts
     return xi, poisson
@@ -1408,6 +1724,189 @@ def get_map_matter_xi(sdir, z_req, r_edges, abundance=5.01e-3, max_p=np.inf,
 
 TNG300_1_BASEPATH = '/flare/Abacus/ajohnson/TNG300/TNG300-1/output/'
 TNG300_2_BASEPATH = '/flare/Abacus/ajohnson/TNG300/TNG300-2/output/'
+TNG300_1_DARK_BASEPATH = '/flare/Abacus/ajohnson/TNG300/TNG300-1-Dark/output/'
+TNG300_2_DARK_BASEPATH = '/flare/Abacus/ajohnson/TNG300/TNG300-2-Dark/output/'
+TNG300_3_BASEPATH = '/flare/Abacus/ajohnson/TNG300/TNG300-3/output/'
+TNG300_3_DARK_BASEPATH = '/flare/Abacus/ajohnson/TNG300/TNG300-3-Dark/output/'
+
+
+# --------------------------------------------------------------------------- #
+# TNG reference samples shared by compare_correlation_functions and
+# compare_crosscorrelation_functions. Each plot_tng* value picks the sample:
+# False/0 off, True/int hydro galaxies (stellar mass), 'match' hydro galaxies at
+# their hydro and their matched-Dark positions, 'Mpeak'/'Vpeak' Dark subhalos
+# ranked on the peak of SubhaloMass/SubhaloVmax.
+# --------------------------------------------------------------------------- #
+_TNG_RUNS = (   # (plot_tng* name, tie-break, label, hydro basePath, dark basePath, color, ls)
+    ('plot_tng2', 1, 'TNG300-2', TNG300_2_BASEPATH, TNG300_2_DARK_BASEPATH, 'red', '--'),
+    ('plot_tng1', 0, 'TNG300-1', TNG300_1_BASEPATH, TNG300_1_DARK_BASEPATH, 'maroon', '-.'),
+    ('plot_tng3', -1, 'TNG300-3', TNG300_3_BASEPATH, TNG300_3_DARK_BASEPATH, 'salmon', (0, (8, 3))),
+)
+_TNG_MODES = {'match': 'match', 'mpeak': 'Mpeak', 'vpeak': 'Vpeak'}
+# dark-matter particle mass [Msun/h] per run: snapshot header MassTable[1] (x 1e10);
+# TNG300-1(-Dark) has no snapshots on disk, so 1/8 of TNG300-2(-Dark) (8x the particles)
+_TNG_DM_MP = {'TNG300-1': 3.186742e8 / 8, 'TNG300-1-Dark': 3.781731e8 / 8,
+              'TNG300-2': 3.186742e8, 'TNG300-2-Dark': 3.781731e8,
+              'TNG300-3': 2.5493936e9, 'TNG300-3-Dark': 3.0253849e9}
+
+
+def _tng_overlay_specs(values):
+    """Overlay curves for the enabled TNG comparisons.
+
+    ``values``: {plot_tng* name: value}. Returns ``(specs, src, prio)``:
+    ``specs`` a list of (key, legend label, style); ``src[key]`` = (mode, hydro
+    basePath, dark basePath) with mode 'hydro', 'matched_hydro',
+    'matched_dark', 'Mpeak' or 'Vpeak'; ``prio`` a list of (priority,
+    tie-break, key) for picking the ratio reference (a string counts as 1).
+
+    Every TNG curve is dashed; colours are shades of red, darkest for the
+    highest resolution (``_TNG_DM_MP``). Legend labels are the run's name: ``TNG300-2``
+    for the hydro galaxies, ``TNG300-2-Dark`` for an Mpeak / Vpeak sample, and both for
+    the two curves of a 'match' comparison (hydro / Dark positions).
+    """
+    specs, src, prio = [], {}, []
+    for arg, tie, name, hydro, dark, color, ls in _TNG_RUNS:
+        on = values.get(arg, False)
+        if not on:
+            continue
+        if isinstance(on, str) and on.lower() not in _TNG_MODES:
+            raise ValueError(f"{arg} string must be 'match', 'Mpeak' or 'Vpeak', got {on!r} "
+                             f"(True or an int selects the hydro galaxies)")
+        mode = _TNG_MODES[on.lower()] if isinstance(on, str) else 'hydro'
+        p = 1 if isinstance(on, str) else int(on)
+        for path in {'hydro': (hydro,), 'match': (hydro, dark)}.get(mode, (dark,)):
+            if not Path(path).is_dir():
+                raise FileNotFoundError(f"{path} not found ({arg}={on!r}); download that run's "
+                                        f"group catalogs first")
+        # mathtext has no \text, so \mathrm for the upright M (h stays italic)
+        if mode in ('Mpeak', 'Vpeak'):
+            key = f'{name}-Dark:{mode}'
+            src[key] = (mode, hydro, dark)
+            specs.append((key, f'{name}-Dark', {}))
+            prio.append((p, tie, key))
+        elif mode == 'match':
+            k_h, k_d = f'{name}:matched_hydro', f'{name}:matched_dark'
+            src[k_h] = ('matched_hydro', hydro, dark)
+            src[k_d] = ('matched_dark', hydro, dark)
+            specs.append((k_h, name, {}))
+            specs.append((k_d, f'{name}-Dark', {}))
+            prio.append((p, tie, k_h))
+        else:
+            src[hydro] = ('hydro', hydro, dark)
+            specs.append((hydro, name, {}))
+            prio.append((p, tie, hydro))
+    # all dashed, in shades of red: darkest for the highest resolution (smallest
+    # particle mass), hydro before Dark within a run
+    order = sorted(range(len(specs)), key=lambda i: (_TNG_DM_MP[src[specs[i][0]][1].rstrip('/').split('/')[-2]],
+                                                     src[specs[i][0]][0] in ('matched_dark', 'Mpeak', 'Vpeak')))
+    shades = ['red'] if len(specs) == 1 else [colormaps['Reds'](f) for f in np.linspace(0.95, 0.45, len(specs))]
+    for rank, i in enumerate(order):
+        specs[i] = (specs[i][0], specs[i][1], dict(color=shades[rank], ls='--'))
+    return specs, src, prio
+
+
+def _tng_matter_path(mode, hydro, dark):
+    """Run whose particles trace the matter field for a sample of this mode."""
+    return hydro if mode in ('hydro', 'matched_hydro') else dark
+
+
+def _tng_col_snapshots(src, redshifts, ztol, need_particles=False, strict=False):
+    """Snapshot (and its redshift) per column for every TNG overlay key.
+
+    A 'match' sample needs the hydro and Dark group catalogs at the same
+    snapshot; with ``need_particles`` the snapshot must also have particle
+    files (``snapdir_<snap>``) in the run that traces the matter field. A
+    column redshift further than ``ztol`` from every usable snapshot raises if
+    ``strict``, else warns and uses the nearest one. Returns
+    ``(col_snap, col_z)``: {key: array per column}.
+    """
+    col_snap, col_z = {}, {}
+    for key, (mode, hydro, dark) in src.items():
+        # both curves of a 'match' comparison must land on the same snapshot,
+        # so they need group catalogs (and particles) in both runs
+        runs = (hydro, dark) if mode.startswith('matched') else (_tng_matter_path(mode, hydro, dark),)
+        sn, zs = get_available_tng_snapshots(runs[0])
+        keep = np.ones(len(sn), bool)
+        for run in runs[1:]:
+            keep &= np.isin(sn, get_available_tng_snapshots(run)[0])
+        if need_particles:
+            for run in runs:
+                keep &= np.array([(Path(run) / f'snapdir_{s:03d}').is_dir() for s in sn])
+        if not keep.any():
+            raise FileNotFoundError(f"{key}: no snapshot has everything this comparison needs "
+                                    f"(group catalogs in {', '.join(runs)}"
+                                    + (', particles in the matter run' if need_particles else '') + ")")
+        sn, zs = sn[keep], zs[keep]
+        cs, cz = np.empty(len(redshifts), int), np.empty(len(redshifts))
+        for col, z_req in enumerate(redshifts):
+            k = np.argmin(np.abs(zs - z_req))
+            if abs(zs[k] - z_req) > ztol:
+                msg = (f"requested redshift {z_req:.3f} has no usable TNG snapshot within {ztol:g} "
+                       f"for {key}; usable redshifts: {', '.join(f'{z:.2f}' for z in zs)}")
+                if strict:
+                    raise ValueError(msg)
+                print(f"WARNING: {msg}; using the nearest, z={zs[k]:.3f} (visible in the "
+                      f"legend's redshift label)")
+            cs[col], cz[col] = int(sn[k]), float(zs[k])
+        col_snap[key], col_z[key] = cs, cz
+    return col_snap, col_z
+
+
+def _tng_sample_positions(mode, hydro, dark, sn, abundance, matched_cache):
+    """Positions [Mpc/h] and box size of one TNG sample at snapshot ``sn``.
+
+    ``matched_cache`` (a dict) shares the hydro->Dark matching between the two
+    curves of a 'match' comparison.
+    """
+    if mode.startswith('matched'):
+        # hydro stellar-mass selection, positions from the hydro run or from
+        # each galaxy's bijective Dark match (same galaxies in both)
+        ck = (hydro, dark, sn)
+        if ck not in matched_cache:
+            matched_cache[ck] = load_tng_matched_to_dark(hydro, dark, sn, abundance)
+        mt = matched_cache[ck]
+        return (mt['pos_dark'] if mode == 'matched_dark' else mt['pos_hydro']), mt['boxsize']
+    path = dark if mode in ('Mpeak', 'Vpeak') else hydro
+    # native TNG box size (header is ckpc/h, SubhaloPos is scaled to Mpc/h)
+    boxsize = il.groupcat.loadHeader(path, sn)['BoxSize'] / 1e3 * u.Mpc
+    if mode in ('Mpeak', 'Vpeak'):
+        # DMO subhalos ranked on the peak of SubhaloMass / SubhaloVmax along
+        # their SubLink main branch (cached per snapshot)
+        m = tng_peak_quantities(dark, sn)[sn][mode]
+        pos = il.groupcat.loadSubhalos(dark, sn, fields=['SubhaloPos']) / 1e3
+        guess = 1e-3 if mode == 'Mpeak' else 1.0
+    else:
+        subs = load_tng_subhalos(hydro, sn)
+        m = subs['SubhaloMassType'][:, il.snapshot.partTypeNum('star')]   # 1e10 Msun/h
+        pos, guess = subs['SubhaloPos'], 1e-3
+    thresh = get_threshold(m, boxsize, guess=guess, abundance=abundance)
+    return pos[m >= thresh, :], boxsize
+
+
+def _map_run_dir(entry):
+    """Run directory of a ``read_maplog_dir`` dict (from its header) or of a path.
+
+    Uses the header's ``OutputDirectory``; if that no longer exists (the run
+    was moved), ``$ABACUS_OUTPUT_ROOT/<SimName>`` (default root
+    ``/flare/Abacus/$USER``).
+    """
+    if not isinstance(entry, dict):
+        return Path(entry)
+    h = entry.get('header', {})
+    tried = []
+    if h.get('OutputDirectory'):
+        p = Path(h['OutputDirectory'])
+        if p.is_dir():
+            return p
+        tried.append(str(p))
+    if h.get('SimName'):
+        root = os.environ.get('ABACUS_OUTPUT_ROOT', f"/flare/Abacus/{os.environ.get('USER', '')}")
+        p = Path(root) / h['SimName']
+        if p.is_dir():
+            return p
+        tried.append(str(p))
+    raise FileNotFoundError("could not find this maplog's run directory from its header; tried "
+                            + (', '.join(tried) or 'nothing (no OutputDirectory/SimName)'))
 
 FLAMINGO_CACHE_DIR = '/flare/Abacus/ajohnson/FLAMINGO/cache'
 FLAMINGO_L1_M8_BASEPATH = 'FLAMINGO/L1_m8/L1_m8/SOAP-HBT/'
@@ -1612,14 +2111,54 @@ def _ratio_suffix(plot_ratio):
     return '_sqrt_ratio' if plot_ratio == 2 else '_ratio'
 
 
-def _xi_plot_values(r, xi, poisson, plot_ratio=False, ref=None):
+def _paired_jk_reals(jk, jk_ref, what):
+    """The leave-one-out realizations of two curves over the jackknife cubes they share,
+    ``(reals, reals_ref)``, so a ratio or difference can be taken cube by cube; ``(None, None)``
+    if either curve has none. If both have realizations that can't be paired (different boxes,
+    or at most one shared cube) a warning naming ``what`` is issued and ``(None, None)`` returned."""
+    if jk is None or jk_ref is None:
+        return None, None
+    if np.isclose(jk['box'], jk_ref['box']):
+        if 'labels' in jk and 'labels' in jk_ref:
+            # cubes empty in either sample have no realization there: use the shared ones
+            common, i1, i2 = np.intersect1d(jk['labels'], jk_ref['labels'], return_indices=True)
+            if len(common) > 1:
+                return jk['reals'][i1], jk_ref['reals'][i2]
+        elif jk['reals'].shape == jk_ref['reals'].shape:
+            return jk['reals'], jk_ref['reals']
+    warnings.warn(
+        "jackknife: realizations not comparable (boxes {:g} vs {:g} Mpc/h, or too few shared cubes); "
+        "propagating the two errors as independent instead of {} cube by cube".format(
+            jk['box'], jk_ref['box'], what))
+    return None, None
+
+
+def _xi_diff_err(xi, err, jk, ref):
+    """Error on ``xi - xi_ref``, sigma(A-B): the jackknife error of the difference taken cube by
+    cube when both curves have realizations over the same cubes (variance the two share cancels),
+    else the two errors added in quadrature as independent. ``ref`` is ``(xi_ref, err_ref[, jk_ref])``."""
+    err_ref = ref[1]
+    jk_ref = ref[2] if len(ref) > 2 else None
+    reals, reals_ref = _paired_jk_reals(jk, jk_ref, 'sigma(A-B)')
+    if reals is None:
+        return np.sqrt(err**2 + err_ref**2)
+    d = reals - reals_ref
+    n = len(d)
+    return np.sqrt((n - 1) / n * ((d - d.mean(0)) ** 2).sum(0))
+
+
+def _xi_plot_values(r, xi, poisson, plot_ratio=False, ref=None, jk=None):
     """Return the ``(y, yerr)`` a correlation-function curve should be drawn with.
 
-    Normally ``y = r**2 * xi`` with Poisson band ``r**2 * poisson``. If
-    ``plot_ratio`` is True, ``ref`` must be the ``(xi_ref, poisson_ref)`` of the
-    curve to divide by (e.g. the TNG curve for that column): returns
-    ``xi / xi_ref`` instead, with the uncertainty propagated from both curves'
-    Poisson bands (assuming they're independent).
+    Normally ``y = r**2 * xi`` with error band ``r**2 * poisson`` (``poisson``
+    is whatever per-bin error the caller has: shot noise or jackknife). If
+    ``plot_ratio`` is True, ``ref`` must be the ``(xi_ref, poisson_ref)`` or
+    ``(xi_ref, poisson_ref, jk_ref)`` of the curve to divide by (e.g. the TNG
+    curve for that column): returns ``xi / xi_ref`` instead. If both curves
+    carry jackknife realizations (``jk`` / ``jk_ref`` from ``_xi_result``) over
+    the same regions of the same box, the error is the jackknife error of the
+    ratio taken region by region, so variance the two samples share cancels;
+    otherwise the two errors are propagated as independent.
 
     ``plot_ratio`` may also be the integer 2 (``True`` is 1): the square root of
     that ratio is returned instead -- the ratio of the two samples' linear
@@ -1629,17 +2168,43 @@ def _xi_plot_values(r, xi, poisson, plot_ratio=False, ref=None):
         if ref is None:
             raise ValueError(
                 "plot_ratio=True requires a reference correlation function "
-                "(e.g. enable plot_tng2/plot_tng1/plot_tng)")
-        xi_ref, poisson_ref = ref
+                "(e.g. enable plot_tng2/plot_tng1/plot_tng3)")
+        xi_ref, poisson_ref = ref[0], ref[1]
+        jk_ref = ref[2] if len(ref) > 2 else None
         y = xi / xi_ref
-        yerr = np.abs(y) * np.sqrt((poisson / xi)**2 + (poisson_ref / xi_ref)**2)
-        if plot_ratio == 2:
-            y = np.sqrt(y)
-            yerr = yerr / (2 * y)    # d sqrt(x) = dx / (2 sqrt(x))
+        reals, reals_ref = _paired_jk_reals(jk, jk_ref, 'sigma(A/B)')
+        if reals is not None:
+            with np.errstate(invalid='ignore', divide='ignore'):
+                ratio_i = reals / reals_ref
+                if plot_ratio == 2:
+                    y, ratio_i = np.sqrt(y), np.sqrt(ratio_i)
+            n = len(ratio_i)
+            yerr = np.sqrt((n - 1) / n * ((ratio_i - ratio_i.mean(0)) ** 2).sum(0))
+        else:
+            yerr = np.abs(y) * np.sqrt((poisson / xi)**2 + (poisson_ref / xi_ref)**2)
+            if plot_ratio == 2:
+                y = np.sqrt(y)
+                yerr = yerr / (2 * y)    # d sqrt(x) = dx / (2 sqrt(x))
     else:
         y = r**2 * xi
         yerr = r**2 * poisson
     return y, yerr
+
+
+def _draw_xi_band(ax, r, y, yerr, color, plot_ratio=False, ratio_band='curve', alpha=0.3):
+    """Shade a curve's uncertainty: ``y +/- yerr`` around the curve, or -- for a
+    ratio with ``ratio_band='one'`` -- ``1 +/- yerr`` around 1, where ``yerr``
+    is the error on the ratio itself (the cube-by-cube jackknife sigma(A/B)
+    when available), i.e. roughly the range the ratio would wander over through
+    noise alone if the two samples had the same true clustering. Drawn lighter
+    there, since several curves' bands overlap at 1.
+    """
+    if ratio_band not in ('one', 'curve'):
+        raise ValueError(f"ratio_band must be 'one' or 'curve', got {ratio_band!r}")
+    if plot_ratio and ratio_band == 'one':
+        ax.fill_between(r, 1 - yerr, 1 + yerr, color=color, alpha=alpha / 2, lw=0)
+    else:
+        ax.fill_between(r, y - yerr, y + yerr, color=color, alpha=alpha)
 
 
 def _widen_for_legends(fig, legends, grid_w, pad=0.15):
@@ -1680,9 +2245,68 @@ def _widen_for_legends(fig, legends, grid_w, pad=0.15):
     fig.subplots_adjust(left=sp.left * fig_w / new_w, right=sp.right * fig_w / new_w)
 
 
+def _abundance_suptitle(fig, axes, abundance, pad=0.08):
+    """Put the MAP number density ``abundance`` above the grid as a suptitle.
+
+    Placed ``pad`` inches above the highest thing already drawn (the row-0
+    'z = ...' titles, or a row legend taller than its row), measured with the
+    renderer rather than relying on suptitle's fixed y=0.98, which collides
+    with the axes titles on short figures. Centred on the panel grid, not the
+    figure, so a legend widening the figure doesn't push it off-centre. Call
+    after everything else is laid out. The suptitle may sit above y=1; that is
+    fine with bbox_inches='tight' (savefig and the inline backend).
+    """
+    man, exp = get_sci_not(abundance)
+    text = r'$n = {:.2f}\times 10^{{{:d}}}\;h^{{3}}\,{{\rm Mpc}}^{{-3}}$'.format(man, exp)
+    x = 0.5 * (axes[0, 0].get_position().x0 + axes[0, -1].get_position().x1)
+    try:
+        renderer = fig.canvas.get_renderer()
+        top = fig.get_tightbbox(renderer).y1          # inches
+    except Exception:               # noqa: BLE001 - layout is cosmetic, never fatal
+        fig.suptitle(text, x=x)
+        return
+    fig.suptitle(text, x=x, y=(top + pad) / fig.get_figheight(), va='bottom')
+
+
+def _xi_axes_grid(nrows, ncols, panel_size, split):
+    """The ``(fig, axes, raxes)`` grid of the correlation-function comparisons.
+
+    ``split`` False: one ``nrows x ncols`` grid of touching panels (x shared by all, y by row);
+    ``raxes`` is None. ``split`` True: every row is an ``r^2 xi`` panel with a ratio panel a third
+    as tall under it, separated enough that the top panel keeps its x tick labels; ``raxes`` holds
+    the ratio panels. Both arrays are ``(nrows, ncols)``.
+    """
+    if not split:
+        fig, axes = plt.subplots(nrows, ncols, sharex=True, sharey='row', squeeze=False,
+                                 figsize=(panel_size[0] * ncols, panel_size[1] * nrows))
+        fig.subplots_adjust(wspace=0, hspace=0)
+        return fig, axes, None
+    main_h, ratio_h = panel_size[1], panel_size[1] / 3
+    gap_in, row_gap_in = 0.45, 0.75          # inches: main -> its ratio panel, row -> next row
+    fig = plt.figure(figsize=(panel_size[0] * ncols,
+                              nrows * (main_h + ratio_h + gap_in) + (nrows - 1) * row_gap_in))
+    outer = fig.add_gridspec(nrows, 1, hspace=row_gap_in / (main_h + ratio_h + gap_in))
+    axes = np.empty((nrows, ncols), dtype=object)
+    raxes = np.empty((nrows, ncols), dtype=object)
+    for row in range(nrows):
+        inner = outer[row].subgridspec(2, ncols, height_ratios=[main_h, ratio_h], wspace=0,
+                                       hspace=gap_in / ((main_h + ratio_h) / 2))
+        for col in range(ncols):
+            sx = axes[0, 0] if (row or col) else None
+            axes[row, col] = fig.add_subplot(inner[0, col], sharex=sx,
+                                             sharey=axes[row, 0] if col else None)
+            raxes[row, col] = fig.add_subplot(inner[1, col], sharex=axes[0, 0],
+                                              sharey=raxes[row, 0] if col else None)
+            if col:
+                axes[row, col].tick_params(labelleft=False)
+                raxes[row, col].tick_params(labelleft=False)
+    return fig, axes, raxes
+
+
 def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                                    row_names=None,
-                                   plot_tng2=False, plot_tng1=False,
+                                   plot_tng2=False, plot_tng1=False, plot_tng3=False, TNG_DMO=None, jackknife=None,
+                                   ratio_band='curve', lw=3, ratio_panel=True, main_band=True,
                                    plot_flamingo=False, flamingo_snapshots=None,
                                    root_dir=None, flamingo_label='FLAMINGO',
                                    flamingo_basePath=FLAMINGO_L1_M8_BASEPATH,
@@ -1691,7 +2315,7 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                                    rmin=2e-2, rmax=40.0, nbins=30, type_str='gg',
                                    abundance=5.01e-3, max_p=1e7, nthreads=26,
                                    cmaps=('Blues_r', 'Greens_r', 'Purples_r', 'Oranges_r'),
-                                   clo=0., chi=0.7, panel_size=(4, 3),
+                                   clo=0., chi=0.7, panel_size=(6, 4.5),
                                    save=False, str_identifier='',
                                    map_default=None, default_label='',
                                    maplog_default_npz=None, maplog_default_r_edges=None,
@@ -1699,7 +2323,7 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                                    xi_cache_dir=None, xi_cache_keys=None,
                                    default_cache_key=None,
                                    show_redshift_in_legend=True,
-                                   legend_loc='row', legend_fontsize='small',
+                                   legend_loc='inside', legend_fontsize='small',
                                    ylim=None, yticks=None,
                                    weighted=False):
     """Compare MAP correlation functions across maplogs on a shared grid.
@@ -1743,19 +2367,51 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         legends -- e.g. two rows both varying ``Omega_M`` but through
         different parameter combinations -- are still distinguishable from the
         figure alone.
-    plot_tng2 : bool or int
-        If truthy, also overplot the TNG300-2-galaxy correlation function (red
-        dashed) in every subplot, using the snapshot matched to the column's
-        redshift. Red is reserved for TNG, which is why it is absent from
-        ``cmaps``. Like ``map_default``, this depends only on the column
-        (redshift), so it is computed once per column and reused across rows
-        rather than recomputed in every subplot.
-    plot_tng1 : bool or int
-        Same as ``plot_tng2`` but for TNG300-1 (dash-dot, orange). The two are
-        independent and can both be enabled at once. Both may be integers: with
-        ``plot_ratio``, the one with the higher value is the ratio reference
-        (True counts as 1; ties go to TNG300-2), e.g. ``plot_tng1=2,
-        plot_tng2=1`` draws both with TNG300-1 as the reference.
+    plot_tng2 : bool, int or {'match', 'Mpeak', 'Vpeak'}
+        Overplot a TNG300-2 correlation function (dashed; every TNG curve is a
+        shade of red, darker for higher resolution, labelled with the run's name,
+        e.g. ``TNG300-2 Hydro`` or, for a Dark-run sample, ``TNG300-2-Dark``) in every subplot,
+        using the snapshot matched to the column's redshift. Red is reserved for
+        TNG, which is why it is absent from ``cmaps``. Like ``map_default``, it
+        depends only on the column (redshift), so it is computed once per column
+        and reused across rows. The value picks the sample (strings are
+        case-insensitive):
+
+        - ``'Vpeak'`` / ``'Mpeak'``: the dark-matter-only run (TNG300-2-Dark),
+          subhalos abundance-matched on the peak of ``SubhaloVmax`` /
+          ``SubhaloMass`` along their SubLink main branch
+          (``tng_peak_quantities``; needs the Dark run's SubLink trees). Peak
+          values survive stripping, so this is the DMO analogue of the MAP
+          selection. At z=0.2, n=5.01e-3 (TNG300-2), Vpeak gives a satellite
+          fraction of 0.31 and xi within ~5-10% of the stellar-mass selection
+          above 0.5 Mpc/h; Mpeak gives 0.26 and ~0.78x on large scales.
+        - ``'match'``: the hydro galaxies (stellar-mass selection) looked up in
+          the Dark run with the bijective LHaloTree match
+          (``load_tng_matched_to_dark``). Two curves over the same matched
+          galaxies: hydro positions (``TNG300-2 Hydro``, the run's ratio
+          reference) and DMO positions (``TNG300-2-Dark``), so
+          their ratio isolates how hydrodynamics moves the galaxies. Unmatched
+          galaxies (mostly satellites; ~43% of them in TNG300-2 at z=0.2) are
+          dropped from both, so these are not the full-sample TNG xi. Needs both
+          runs' group catalogs at the same snapshot.
+        - ``True`` (or a positive int): the hydro run's galaxies,
+          abundance-matched on stellar mass. ``False``/0: not plotted. Any
+          other string raises.
+
+        With ``plot_ratio`` and several TNG comparisons, the one with the
+        highest value is the reference, a string counting as 1 and True as 1
+        (ties: TNG300-2, then TNG300-1, then TNG300-3); e.g. ``plot_tng1=2,
+        plot_tng2=1`` makes TNG300-1 the reference.
+    plot_tng1 : same as ``plot_tng2``
+        For TNG300-1. TNG300-1-Dark is not downloaded, so
+        only the hydro option works at present.
+    plot_tng3 : same as ``plot_tng2``
+        For TNG300-3. Hydro and Dark group catalogs at
+        snapshots 29, 33, 50, 84 and the Dark SubLink trees are on disk.
+    TNG_DMO : False
+        Removed: pass ``'match'``, ``'Mpeak'`` or ``'Vpeak'`` as the ``plot_tng*``
+        value instead. Kept only so existing ``TNG_DMO=False`` calls still run;
+        any other value raises.
     plot_flamingo : bool
         If True, also overplot the FLAMINGO (SOAP) correlation function (black
         dotted) in every subplot, using the snapshot matched to the column's
@@ -1786,7 +2442,7 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         warning (identifying the mismatched snapshot/timeslice) and proceeds
         using the nearest available one anyway, so the caller can judge whether
         it's acceptable. With a per-panel ``legend_loc`` the redshift actually
-        used is also drawn into that curve's legend label; a 'row'/'figure'
+        used is also drawn into that curve's legend label; an 'inside'/'row'/'figure'
         legend covers every column at once and so carries no redshift, leaving
         the printed warning as the only notice.
     rmin, rmax, nbins : float, float, int
@@ -1840,28 +2496,22 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         If False the redshift is dropped (it is still in the column titles), so
         only the descriptive labels in the left-most column remain; columns left
         with no labelled curves get no legend. Ignored (treated as False) by the
-        'row' and 'figure' ``legend_loc`` modes, whose single legend describes
+        'inside', 'row' and 'figure' ``legend_loc`` modes, whose single legend describes
         every column and so cannot carry one column's redshift.
-    legend_loc : {'row', 'figure', matplotlib loc string, None}
-        Where the legends go. The panels touch (``wspace=0``), so a legend drawn
-        *inside* a panel that is wider than ``panel_size[0]`` spills into the
-        next column, where that panel's opaque background paints over the
-        overflow -- a long label (e.g. a full parameter set) therefore shows up
-        clipped, or not at all, while a short one in the next column shows fine.
-        The default ``'row'`` avoids this: one legend per row, placed outside
-        the grid to the right of the last column, with the figure widened by the
-        legends' measured width to make room for them, so every entry is always
-        fully visible. Its entries
-        are the left-most column's curves (the only ones carrying the
-        descriptive ``labels``); the same curves in the same colors recur in
-        every column of the row, so one legend describes the whole row.
-        ``'figure'`` draws a single legend for the whole grid, below it, built
-        the same way from the top-left panel (for when every row draws the same
-        set of curves). Any matplotlib location string ('best', 'upper right',
-        ...) instead puts a legend inside every panel at that location --
-        'best' is matplotlib's own per-panel choice, so it moves around from
-        panel to panel and is the one setting that can clip. ``None`` draws no
-        legend at all.
+    legend_loc : {'inside', 'row', 'figure', matplotlib loc string, None}
+        Where the legends go. The default ``'inside'`` draws one legend per row,
+        inside that row's left-most panel (matplotlib's 'best' spot). Its entries
+        are that panel's curves (the only ones carrying the descriptive
+        ``labels``); the same curves in the same colors recur in every column of
+        the row, so one legend describes the whole row. The panels touch
+        (``wspace=0``), so a legend wider than ``panel_size[0]`` (e.g. a full
+        parameter set as a label) is clipped by the next column; use ``'row'``
+        then: the same legend, placed outside the grid to the right of the last
+        column, with the figure widened by its measured width so every entry is
+        visible. ``'figure'`` draws a single legend for the whole grid, below it,
+        built from the top-left panel (for when every row draws the same set of
+        curves). Any matplotlib location string ('best', 'upper right', ...) puts
+        a legend in every panel at that location. ``None`` draws no legend.
     legend_fontsize : str or float
         Font size of the legend text (any matplotlib ``fontsize``).
     plot_ratio : int {0, 1, 2}
@@ -1870,13 +2520,13 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         ``r^2 xi(r)`` next to it. 2: plot the square root of that ratio, i.e. the
         ratio of the linear biases (the dotted lines then mark +/-10% of the
         plotted quantity, and the y-range is narrowed accordingly). The
-        reference is the TNG comparison with the higher ``plot_tng1``/``plot_tng2``
-        value (ties: ``plot_tng2``), else ``plot_flamingo``; if none of those are
+        reference is the TNG comparison with the highest ``plot_tng1``/``plot_tng2``/
+        ``plot_tng3`` value (ties: TNG300-2, then -1, then -3), else ``plot_flamingo``; if none of those are
         enabled, ``map_default`` is used as the reference instead (as in
         ``plot_cosmo_variations.py``, which has no TNG/FLAMINGO overlay). The
         reference curve itself is drawn as a horizontal line at 1 instead of
         its own curve. Requires at least one of
-        ``plot_tng2``/``plot_tng1``/``plot_flamingo``/``map_default``.
+        ``plot_tng2``/``plot_tng1``/``plot_tng3``/``plot_flamingo``/``map_default``.
     xscale : {'log', 'linear'}
         Scale of the x-axis (separation ``r``).
     ylim : tuple (ymin, ymax), optional
@@ -1920,18 +2570,67 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         counts with a weight equal to its multiplicity. The MAP selection (abundance threshold, timeslice) is unchanged
         (see ``get_map_xi``). The error band is the pair-count shot noise (``xi_poisson``), which ignores the variance
         added by unequal weights. Cannot be combined with ``xi_cache_dir``: cached values are unweighted, so that raises.
-        The TNG / FLAMINGO overlays are unaffected.
+        The TNG / FLAMINGO overlays are not plotted when weighted (a warning is issued): weighting them is not
+        implemented yet, as it needs a choice of which TNG / FLAMINGO mass corresponds to MAP multiplicity. With
+        ``plot_ratio``, the ratio reference then falls back to ``map_default`` (which is required).
+    jackknife : int or 3-tuple, optional
+        Error bands are drawn only with this: without it no band is drawn at all (the pair-count shot noise
+        underestimates the error by a large factor, so it isn't shown). With it, every band is a jackknife error: the box is cut into
+        sub-cubes (``(4, 4, 4)``: 4 slabs along each axis, 64 cubes) and xi is recomputed with each cube left out
+        (see ``get_xi``). The jackknife variance already includes the shot noise, so nothing is added to it. With
+        ``plot_ratio``, a ratio between two curves in the same box with the same cubes (MAPs, ``map_default`` and
+        TNG in a TNG300-size MAP box) is taken cube by cube, so variance shared by the two samples cancels; a
+        ratio involving FLAMINGO (a different box) or ``maplog_default_npz`` (stored errors only) propagates the
+        two errors as independent. Errors on scales approaching the cube size (BoxSize/4 = 51 Mpc/h for TNG300
+        with ``(4, 4, 4)``) are unreliable. With ``xi_cache_dir``, the realizations are cached too (under a name
+        that includes the divisions).
+    lw : float
+        Line width of every curve (MAPs, ``map_default``, TNG, FLAMINGO) and of the ratio reference line.
+    ratio_band : {'one', 'curve'}
+        With ``plot_ratio``: ``'curve'`` (default) shades each curve's error band around the curve itself --
+        ``ratio +/- sigma(ratio)``, the standard error of the measured ratio. ``'one'`` shades it around 1 instead
+        -- ``1 +/- sigma(ratio)``, roughly the range the ratio would cover through noise alone if the curve and the
+        reference had the same true clustering; the test is the same (|ratio - 1| > sigma), but the bands stack in
+        one strip, which reads better when many curves share a panel. No effect without ``plot_ratio``.
+    ratio_panel : bool
+        With ``plot_ratio`` (default True): every row keeps its ``r^2 xi`` panel (with jackknife bands when
+        ``jackknife`` is set) and gets the ratio in a panel a third as tall underneath, separated enough that
+        the top panel keeps its x-axis tick labels. The ratio panels carry the ratio's jackknife errors (taken
+        cube by cube, drawn as ``ratio_band`` says) and dotted lines at +/-10%; ``ylim`` / ``yticks`` then set
+        the ratio panels, while the ``r^2 xi`` panels scale automatically. False: the ratio replaces the
+        ``r^2 xi`` panel, as before.
+    main_band : {True, False, 'diff'}
+        Error bands in the ``r^2 xi`` panels (with ``jackknife``). True (default): each curve's own jackknife
+        error. False: none. ``'diff'``: around every curve except the ratio reference (which is drawn bare),
+        ``r^2 sigma(xi - xi_ref)``, the jackknife error of its difference from the reference taken cube by cube,
+        so variance the two share cancels; the curves differ significantly where the reference lies outside the
+        band (not where bands fail to overlap). Requires ``plot_ratio``. Against FLAMINGO or
+        ``maplog_default_npz`` (no paired realizations) the two errors are added in quadrature. The ratio's
+        bands are always drawn, whether in the panels below (``ratio_panel``) or in place of the ``r^2 xi``
+        panels (where ``main_band`` has no effect).
 
     Returns
     -------
-    (fig, axes) : the Figure and the 2D ndarray of Axes.
+    (fig, axes) : the Figure and the 2D ndarray of Axes. With ``plot_ratio`` and ``ratio_panel``,
+    ``(fig, axes, ratio_axes)``: ``axes`` the ``r^2 xi`` panels, ``ratio_axes`` the ratio panels below them,
+    both ``(nrows, ncols)``.
     """
+    save, str_identifier = resolve_save(save, str_identifier)
     redshifts = np.atleast_1d(redshifts).astype(float)
     nrows = len(maplog_tuples)
     ncols = len(redshifts)
 
     if weighted and xi_cache_dir is not None:
         raise ValueError("weighted cannot be combined with xi_cache_dir (cached correlation functions are unweighted)")
+    if weighted and (plot_tng2 or plot_tng1 or plot_tng3 or plot_flamingo):
+        # A weighted MAP curve next to an unweighted reference is not a like-for-like comparison, so drop the
+        # references rather than plot them unweighted. Weighting them properly first needs a choice of which
+        # TNG / FLAMINGO mass plays the role of MAP multiplicity.
+        warnings.warn(
+            "weighted=True: not plotting the TNG300 / FLAMINGO correlation functions. Weighted reference curves "
+            "are not implemented yet; implementing them requires choosing which TNG / FLAMINGO mass corresponds "
+            "to MAP multiplicity.", stacklevel=2)
+        plot_tng2 = plot_tng1 = plot_tng3 = plot_flamingo = False
 
     if labels is not None:
         assert len(labels) == nrows, "labels must have one tuple per maplog tuple (row)"
@@ -1967,22 +2666,26 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
     # style). 'key' is a TNG basePath for TNG comparisons, or the sentinel
     # 'flamingo' for the FLAMINGO comparison; it indexes into overlay_xi below.
     overlay_specs = []
-    if plot_tng2:
-        overlay_specs.append((TNG300_2_BASEPATH, 'TNG300-2', dict(color='red', ls='--')))
-    if plot_tng1:
-        overlay_specs.append((TNG300_1_BASEPATH, 'TNG300-1', dict(color='maroon', ls='-.')))
+    if TNG_DMO is not False and TNG_DMO is not None:
+        raise ValueError("TNG_DMO has been removed: pass 'match', 'Mpeak' or 'Vpeak' as the "
+                         "plot_tng2/plot_tng1/plot_tng3 value instead (e.g. plot_tng2='Vpeak')")
+    # tng_src: overlay key -> (mode, hydro basePath, dark basePath); see _tng_overlay_specs
+    tng_specs, tng_src, tng_prio = _tng_overlay_specs(
+        dict(plot_tng2=plot_tng2, plot_tng1=plot_tng1, plot_tng3=plot_tng3))
+    # TNG300-2's hydro-run curves (stellar-mass sample, or a 'match' pair's hydro positions)
+    # are labelled 'TNG300-2 Hydro' here, to set them apart from the -Dark curves
+    tng_specs = [(k, 'TNG300-2 Hydro' if lbl == 'TNG300-2' else lbl, st) for k, lbl, st in tng_specs]
+    overlay_specs.extend(tng_specs)
     if plot_flamingo:
         if flamingo_snapshots is None:
             raise ValueError("plot_flamingo=True requires flamingo_snapshots")
         overlay_specs.append(('flamingo', flamingo_label, dict(color='black', ls=':')))
 
     if plot_ratio and not overlay_specs and not have_default:
-        raise ValueError("plot_ratio=True requires plot_tng2, plot_tng1, plot_flamingo, or "
+        raise ValueError("plot_ratio=True requires plot_tng2, plot_tng1, plot_tng3, plot_flamingo, or "
                          "map_default to provide the reference correlation function")
     # ratio reference: the TNG comparison with the highest plot_tng* value (ties
     # go to TNG300-2, then TNG300-1); else FLAMINGO if enabled
-    tng_prio = [(int(plot_tng2), 1, TNG300_2_BASEPATH), (int(plot_tng1), 0, TNG300_1_BASEPATH)]
-    tng_prio = [t for t in tng_prio if t[0] > 0]
     if tng_prio:
         ref_key = max(tng_prio)[2]
     else:
@@ -1995,27 +2698,7 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
 
     # resolve each column redshift to a TNG snapshot (within ztol of an available one),
     # independently per TNG comparison (their snapshot lists need not match)
-    star_type = il.snapshot.partTypeNum('star') if (plot_tng2 or plot_tng1) else None
-    tng_col_snap = {}  # basePath -> array of snapnos, one per column
-    tng_col_z    = {}  # basePath -> array of the *actual* matched snapshot redshifts
-    for basePath, _, _ in overlay_specs:
-        if basePath == 'flamingo':
-            continue
-        tng_snapnos, tng_zs = get_available_tng_snapshots(basePath)
-        col_snap = np.empty(ncols, dtype=int)
-        col_z    = np.empty(ncols, dtype=float)
-        for col, z_req in enumerate(redshifts):
-            k = np.argmin(np.abs(tng_zs - z_req))
-            if abs(tng_zs[k] - z_req) > ztol:
-                print(
-                    "WARNING: requested redshift {:.3f} has no TNG snapshot within {:g} "
-                    "(2 decimal places); using nearest available z={:.3f} for {} "
-                    "(the mismatch is visible in the legend's redshift label)".format(
-                        z_req, ztol, tng_zs[k], basePath))
-            col_snap[col] = int(tng_snapnos[k])
-            col_z[col]    = float(tng_zs[k])
-        tng_col_snap[basePath] = col_snap
-        tng_col_z[basePath]    = col_z
+    tng_col_snap, tng_col_z = _tng_col_snapshots(tng_src, redshifts, ztol)
 
     # resolve each column redshift to a FLAMINGO snapshot (within ztol of an available one)
     flamingo_col_step = flamingo_col_z = None
@@ -2037,10 +2720,11 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
     # The gray dashed reference (map_default) is the single result everything is
     # compared against. Its correlation function depends only on the column
     # redshift, so compute it once per column here and reuse it across all rows.
-    default_xi = default_poisson = default_z = None
+    default_xi = default_poisson = default_z = default_jk = None
     if npz_default is not None:
         default_xi      = [None] * ncols
         default_poisson = [None] * ncols
+        default_jk      = [None] * ncols
         default_z       = [None] * ncols
         zs_npz = np.atleast_1d(npz_default['redshifts']).astype(float)
         for col, z_req in enumerate(redshifts):
@@ -2052,9 +2736,11 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
             default_z[col]       = float(zs_npz[j])
             default_xi[col]      = np.asarray(npz_default[f'xi_{j}'])
             default_poisson[col] = np.asarray(npz_default[f'err_{j}'])
+            default_jk[col]      = None   # stored errors only: ratios to it use them as independent
     elif map_default is not None:
         default_xi      = [None] * ncols
         default_poisson = [None] * ncols
+        default_jk      = [None] * ncols
         default_z       = [None] * ncols
         for col, z_req in enumerate(redshifts):
             ts, zm = map_step_for_redshift(map_default, z_req)
@@ -2066,37 +2752,32 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                         z_req, ztol, zm))
             default_z[col] = zm
             if xi_cache_dir is not None and default_cache_key is not None:
-                default_xi[col], default_poisson[col] = get_map_xi_cached(
+                res = get_map_xi_cached(
                     map_default, default_cache_key, ts, r_edges, xi_cache_dir,
-                    abundance=abundance, max_p=max_p, nthreads=nthreads)
+                    abundance=abundance, max_p=max_p, nthreads=nthreads, jackknife=jackknife)
             else:
-                default_xi[col], default_poisson[col] = get_map_xi(
+                res = get_map_xi(
                     map_default, ts, r_edges, abundance=abundance,
-                    max_p=max_p, nthreads=nthreads, weighted=weighted)
+                    max_p=max_p, nthreads=nthreads, weighted=weighted, jackknife=jackknife)
+            default_xi[col], default_poisson[col] = res[0], res[1]
+            default_jk[col] = res[2] if len(res) > 2 else None
 
     # Each reference-catalog comparison also depends only on the column
     # redshift (not the row), so compute its correlation function once per
     # column here and reuse it across all rows rather than recomputing it in
     # every subplot.
     overlay_xi = {}  # key -> [(xi, poisson), ...] one per column
-    for basePath, _, _ in overlay_specs:
-        if basePath == 'flamingo':
-            continue
+    matched_cache = {}  # shares the hydro->Dark matching between a 'match' pair's two curves
+    for key, (mode, hydro_path, dark_path) in tng_src.items():
         col_xi = [None] * ncols
         for col in range(ncols):
-            sn           = int(tng_col_snap[basePath][col])
-            tng_subhalos = load_tng_subhalos(basePath, sn)
-            m_tng        = tng_subhalos['SubhaloMassType'][:, star_type]  # 1e10 Msun
-            # native TNG box size (header is ckpc/h, SubhaloPos is scaled to Mpc/h)
-            tng_boxsize  = il.groupcat.loadHeader(basePath, sn)['BoxSize'] / 1e3 * u.Mpc
-            tng_thresh   = get_threshold(m_tng, tng_boxsize, guess=1e-3, abundance=abundance)
-            msk_tng      = m_tng >= tng_thresh
-            twopt        = get_xi(tng_subhalos['SubhaloPos'][msk_tng, :], r_edges,
-                                  tng_boxsize, max_p=max_p, nthreads=nthreads)
-            xi_tng       = twopt.get_corr(return_sep=False)
-            poisson_tng  = np.sqrt(twopt.D1D2.wcounts) / twopt.R1R2.wcounts
-            col_xi[col] = (xi_tng, poisson_tng)
-        overlay_xi[basePath] = col_xi
+            pos_tng, tng_boxsize = _tng_sample_positions(mode, hydro_path, dark_path,
+                                                         int(tng_col_snap[key][col]),
+                                                         abundance, matched_cache)
+            twopt        = get_xi(pos_tng, r_edges, tng_boxsize, max_p=max_p, nthreads=nthreads,
+                                  jackknife=jackknife)
+            col_xi[col]  = _xi_result(twopt, tng_boxsize.value)   # (xi, err, jk)
+        overlay_xi[key] = col_xi
 
     if plot_flamingo:
         col_xi = [None] * ncols
@@ -2109,15 +2790,53 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                                              abundance=abundance)
             msk_flamingo     = flam['mass'] >= flamingo_thresh
             twopt            = get_xi(flam['pos'][msk_flamingo, :], r_edges, flamingo_boxsize,
-                                      max_p=max_p, nthreads=nthreads)
-            xi_flamingo      = twopt.get_corr(return_sep=False)
-            poisson_flamingo = np.sqrt(twopt.D1D2.wcounts) / twopt.R1R2.wcounts
-            col_xi[col] = (xi_flamingo, poisson_flamingo)
+                                      max_p=max_p, nthreads=nthreads, jackknife=jackknife)
+            # its own box's jackknife error, but no realizations: a different box
+            # can't be divided region by region
+            xi_flamingo, err_flamingo, _ = _xi_result(twopt, flamingo_boxsize.value)
+            col_xi[col] = (xi_flamingo, err_flamingo, None)
         overlay_xi['flamingo'] = col_xi
 
-    fig, axes = plt.subplots(nrows, ncols, sharex=True, sharey='row', squeeze=False,
-                             figsize=(panel_size[0] * ncols, panel_size[1] * nrows))
-    fig.subplots_adjust(wspace=0, hspace=0)
+    # With plot_ratio and ratio_panel (default), each row is two panels: r^2 xi on top
+    # and the ratio below it, a third as tall, with a gap so the top panel keeps its own
+    # x-axis. Otherwise one panel per row (r^2 xi, or the ratio in place of it).
+    split = bool(plot_ratio) and ratio_panel
+    if main_band not in (True, False, 'diff'):
+        raise ValueError(f"main_band must be True, False or 'diff', got {main_band!r}")
+    if main_band == 'diff' and not plot_ratio:
+        raise ValueError("main_band='diff' needs a reference curve to difference against: set plot_ratio")
+    fig, axes, raxes = _xi_axes_grid(nrows, ncols, panel_size, split)
+    main_ratio = plot_ratio if not split else False      # what the top panels show
+
+    def _draw_curve(ax, rax, xi_c, err_c, jk_c, ref, is_ref, row, label, color, **style):
+        """One curve: in the top panel (r^2 xi, or the ratio without ``ratio_panel``) and, with
+        ``ratio_panel``, its ratio to ``ref`` in the panel below. ``is_ref``: this curve is the
+        ratio reference, drawn there as a line at 1."""
+        if is_ref and main_ratio:
+            ax.axhline(1.0, lw=lw, color=color, label=label, **style)
+        else:
+            y, yerr = _xi_plot_values(r, xi_c, err_c, main_ratio, ref, jk=jk_c)
+            ax.plot(r, y, lw=lw, color=color, label=label, **style)
+            # shot-noise bands are not drawn; main_band=False drops only the r^2 xi bands
+            band = jackknife is not None and (main_band or main_ratio)
+            if band and main_band == 'diff' and not main_ratio:
+                # sigma(curve - reference), drawn around the non-reference curves only
+                band = not is_ref
+                if band:
+                    yerr = r**2 * _xi_diff_err(xi_c, err_c, jk_c, ref)
+            if band:
+                _draw_xi_band(ax, r, y, yerr, color, main_ratio, ratio_band)
+            if not main_ratio:
+                data_ymax[row] = max(data_ymax[row], np.nanmax(y + (yerr if band else 0)))
+        if rax is None:
+            return
+        if is_ref:
+            rax.axhline(1.0, lw=lw, color=color, **style)
+            return
+        y, yerr = _xi_plot_values(r, xi_c, err_c, plot_ratio, ref, jk=jk_c)
+        rax.plot(r, y, lw=lw, color=color, **style)
+        if jackknife is not None:
+            _draw_xi_band(rax, r, y, yerr, color, plot_ratio, ratio_band)
 
     def _legend_label(base, z, col):
         """Legend text for one curve: every column gets the redshift (unless
@@ -2125,11 +2844,11 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         carries the descriptive ``base`` label -- every other column would
         otherwise just repeat it once per row.
 
-        A 'row'/'figure' legend stands for every column at once, so a per-column
+        An 'inside'/'row'/'figure' legend stands for every column at once, so a per-column
         redshift in it would be wrong for all but the column it was taken from:
         those modes get the descriptive label alone, whatever
         ``show_redshift_in_legend`` says."""
-        if not show_redshift_in_legend or legend_loc in ('row', 'figure'):
+        if not show_redshift_in_legend or legend_loc in ('inside', 'row', 'figure'):
             return base if (col == 0 and base) else '_nolegend_'
         z_str = f'z={z:.3f}'
         return f'{base} ({z_str})' if (col == 0 and base) else z_str
@@ -2148,31 +2867,24 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
         fracs  = clo + (chi - clo) * np.linspace(0, 1, max(n_map, 1))
         for col, z_req in enumerate(redshifts):
             ax = axes[row][col]
+            rax = raxes[row][col] if split else None
             if plot_ratio and overlay_specs:
                 ref = overlay_xi[ref_key][col]
             elif ratio_uses_default:
-                ref = (default_xi[col], default_poisson[col])
+                ref = (default_xi[col], default_poisson[col], default_jk[col])
             else:
                 ref = None
 
             # gray dashed reference, precomputed once per column
             if have_default:
                 default_curve_label = _legend_label(default_label, default_z[col], col)
-                if ratio_uses_default:
-                    # ratio-to-itself is exactly 1 everywhere: draw a flat
-                    # reference line (matching the overlay-as-its-own-ref case
-                    # below, and plot_map_variations.py's style) instead of
-                    # dividing map_default by itself.
-                    ax.axhline(1.0, ls='--', lw=2, color='gray', label=default_curve_label)
+                # as the ratio reference (no TNG/FLAMINGO) its ratio to itself is a flat
+                # line at 1 (plot_map_variations.py's style), not map_default / itself
+                _draw_curve(ax, rax, default_xi[col], default_poisson[col], default_jk[col], ref,
+                            ratio_uses_default, row, default_curve_label, 'gray', ls='--')
+                if ratio_uses_default and not split:
                     ax.axhline(0.9, ls=':', lw=2.5, color='gray', alpha=0.8)
                     ax.axhline(1.1, ls=':', lw=2.5, color='gray', alpha=0.8)
-                else:
-                    xi_d, poisson_d = default_xi[col], default_poisson[col]
-                    y_d, yerr_d = _xi_plot_values(r, xi_d, poisson_d, plot_ratio, ref)
-                    ax.plot(r, y_d, '--', lw=2, color='gray', label=default_curve_label)
-                    ax.fill_between(r, y_d - yerr_d, y_d + yerr_d, color='gray', alpha=0.3)
-                    if not plot_ratio:
-                        data_ymax[row] = max(data_ymax[row], np.nanmax(y_d + yerr_d))
 
             for m, maplog in enumerate(maplogs):
                 ts, zm      = map_step_for_redshift(maplog, z_req)
@@ -2183,79 +2895,82 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                         "available z={:.4f} (the mismatch is visible in the legend's "
                         "redshift label)".format(z_req, ztol, row, m, zm))
                 if xi_cache_dir is not None and xi_cache_keys is not None:
-                    xi, poisson = get_map_xi_cached(
+                    res = get_map_xi_cached(
                         maplog, xi_cache_keys[row][m], ts, r_edges, xi_cache_dir,
-                        abundance=abundance, max_p=max_p, nthreads=nthreads)
+                        abundance=abundance, max_p=max_p, nthreads=nthreads, jackknife=jackknife)
                 else:
-                    xi, poisson = get_map_xi(maplog, ts, r_edges, abundance=abundance,
-                                             max_p=max_p, nthreads=nthreads, weighted=weighted)
+                    res = get_map_xi(maplog, ts, r_edges, abundance=abundance,
+                                     max_p=max_p, nthreads=nthreads, weighted=weighted,
+                                     jackknife=jackknife)
+                xi, poisson = res[0], res[1]
+                jk = res[2] if len(res) > 2 else None
                 base_label = str(labels[row][m]) if labels is not None else ''
                 label = _legend_label(base_label, zm, col)
-                color = cmap(fracs[m])
-                y, yerr = _xi_plot_values(r, xi, poisson, plot_ratio, ref)
-                ax.plot(r, y, '-', lw=2, color=color, label=label)
-                ax.fill_between(r, y - yerr, y + yerr, color=color, alpha=0.3)
-                if not plot_ratio:
-                    data_ymax[row] = max(data_ymax[row], np.nanmax(y + yerr))
+                _draw_curve(ax, rax, xi, poisson, jk, ref, False, row, label, cmap(fracs[m]), ls='-')
 
             # --- optional reference catalogs (TNG galaxies / FLAMINGO halos),
             # precomputed once per column above and reused across rows ---
             for key, overlay_label, style in overlay_specs:
-                xi_o, poisson_o = overlay_xi[key][col]
+                xi_o, poisson_o, jk_o = overlay_xi[key][col]
                 overlay_z = flamingo_col_z[col] if key == 'flamingo' else tng_col_z[key][col]
                 overlay_curve_label = _legend_label(overlay_label, overlay_z, col)
-                if plot_ratio and key == ref_key:
-                    # this is the reference curve itself: ratio to itself is 1
-                    ax.axhline(1.0, lw=2, label=overlay_curve_label, **style)
-                    continue
-                y_o, yerr_o = _xi_plot_values(r, xi_o, poisson_o, plot_ratio, ref)
-                ax.plot(r, y_o, lw=2, label=overlay_curve_label, **style)
-                ax.fill_between(r, y_o - yerr_o, y_o + yerr_o, color=style['color'], alpha=0.3)
-                if not plot_ratio:
-                    data_ymax[row] = max(data_ymax[row], np.nanmax(y_o + yerr_o))
+                st = {k: v for k, v in style.items() if k != 'color'}
+                # the reference curve itself: its ratio to itself is a line at 1
+                _draw_curve(ax, rax, xi_o, poisson_o, jk_o, ref, bool(plot_ratio) and key == ref_key,
+                            row, overlay_curve_label, style['color'], **st)
 
             ax.set(xscale=xscale)
             ax.grid()
-            # 'row'/'figure' legends are drawn once, after the grid is filled
-            if (legend_loc not in (None, False, 'row', 'figure')
+            if split:
+                for v in (0.9, 1.1):          # +/-10% of the plotted ratio
+                    rax.axhline(v, ls=':', lw=2, color='gray', alpha=0.8)
+                rax.grid()
+            # 'inside'/'row'/'figure' legends are drawn once, after the grid is filled
+            if (legend_loc not in (None, False, 'inside', 'row', 'figure')
                     and ax.get_legend_handles_labels()[0]):   # none if every label was suppressed
                 ax.legend(loc=legend_loc, fontsize=legend_fontsize)
             if row == 0:
-                man,exp = get_sci_not(abundance)
-                ax.set_title(f'z = {z_req:.2f}') # , $n={:.1f}\times 10^{{{:d}}}\;\;[h^{{3}}Mpc^{{-3}}]$'.format(z_req,man,exp))
+                ax.set_title(f'z = {z_req:.2f}')
 
     # Each row shares a y-axis only with itself (sharey='row'), so the limit
     # is set per row from the actual max plotted across that row's columns,
     # rather than a single grid-wide limit that could clip a row whose
     # amplitude differs from the others.
     for row in range(nrows):
-        if plot_ratio:
+        # the axes showing the ratio: the panel below with ratio_panel, else the panel itself
+        rat = (raxes if split else axes)[row, 0] if plot_ratio else None
+        if not main_ratio:
+            axes[row, 0].set_ylim(0, data_ymax[row] * 1.05)
+        if rat is not None:
             # matches plot_map_variations.py's wider ratio-to-fiducial range
             if plot_ratio == 2:
-                axes[row, 0].set_ylim(0.85, 1.15) if ratio_uses_default else axes[row, 0].set_ylim(0.9, 1.1)
+                rat.set_ylim(0.85, 1.15) if ratio_uses_default else rat.set_ylim(0.9, 1.1)
             else:
-                axes[row, 0].set_ylim(0.7, 1.3) if ratio_uses_default else axes[row, 0].set_ylim(0.8, 1.2)
-        else:
-            axes[row, 0].set_ylim(0, data_ymax[row] * 1.05)
+                rat.set_ylim(0.7, 1.3) if ratio_uses_default else rat.set_ylim(0.8, 1.2)
+        tgt = rat if rat is not None else axes[row, 0]     # ylim / yticks act on the ratio when there is one
         if ylim is not None:
-            axes[row, 0].set_ylim(ylim)
+            tgt.set_ylim(ylim)
         if yticks is not None:
-            axes[row, 0].set_yticks(yticks)
-        elif plot_ratio:
-            # panels touch (hspace=0), so a tick at a row's y-limit collides with the
-            # neighbouring row's: keep the ticks (1 - d, 1, 1 + d) strictly inside the
-            # limits -- 0.8, 1, 1.2 for the default (0.7, 1.3) ratio range
-            lo, hi = axes[row, 0].get_ylim()
+            tgt.set_yticks(yticks)
+        elif rat is not None:
+            # keep the ticks (1 - d, 1, 1 + d) strictly inside the limits, clear of the
+            # neighbouring panel's -- 0.8, 1, 1.2 for the default (0.7, 1.3) ratio range
+            lo, hi = rat.get_ylim()
             hw = (hi - lo) / 2
             d  = 0.2 if hw > 0.2 else 0.1 if hw > 0.1 else 0.05
-            axes[row, 0].set_yticks([1 - d, 1.0, 1 + d])
+            rat.set_yticks([1 - d, 1.0, 1 + d])
 
     # One legend per row (or one for the figure), outside the grid: a row draws
     # the same curves in the same colors in every one of its columns, so the
     # left-most panel's handles -- the ones carrying the descriptive labels --
     # describe the whole row. Anchored past the right edge of the last column,
     # where no other panel can paint over it.
-    if legend_loc == 'row':
+    if legend_loc == 'inside':
+        for row in range(nrows):
+            handles, lbls = axes[row, 0].get_legend_handles_labels()
+            if handles:
+                axes[row, 0].legend(handles, lbls, loc='best', fontsize=legend_fontsize)
+    elif legend_loc == 'row':
         legends = []
         for row in range(nrows):
             handles, lbls = axes[row, 0].get_legend_handles_labels()
@@ -2271,24 +2986,38 @@ def compare_correlation_functions(maplog_tuples, redshifts, labels=None,
                        ncol=min(len(handles), 3), fontsize=legend_fontsize)
 
     # shared axis labels on the outer edge only
-    for ax in axes[-1, :]:
+    for ax in (raxes if split else axes)[-1, :]:
         ax.set_xlabel(r'r [$h^{-1}Mpc$]')
+    if split:
+        for row in range(nrows):
+            for col in range(ncols):     # the top panels keep their own x-axis
+                axes[row, col].tick_params(labelbottom=True)
     if plot_ratio:
         ratio_ylabel = r'$\xi_{%s}/\xi_{%s,\rm ref}$' % (type_str, type_str)
         if plot_ratio == 2:
             ratio_ylabel = r'$\sqrt{\xi_{%s}/\xi_{%s,\rm ref}}$' % (type_str, type_str)
         for row in range(nrows):
-            lbl = f'{row_names[row]}\n{ratio_ylabel}' if row_names is not None else ratio_ylabel
-            axes[row, 0].set_ylabel(lbl, fontsize='small' if row_names is not None else None)
+            if split:
+                main_lbl = r'$r^2\xi_{%s}(r)$' % type_str
+                axes[row, 0].set_ylabel(f'{row_names[row]}\n{main_lbl}' if row_names is not None else main_lbl,
+                                        fontsize='small' if row_names is not None else None)
+                raxes[row, 0].set_ylabel(ratio_ylabel, fontsize='small')
+            else:
+                lbl = f'{row_names[row]}\n{ratio_ylabel}' if row_names is not None else ratio_ylabel
+                axes[row, 0].set_ylabel(lbl, fontsize='small' if row_names is not None else None)
     elif row_names is not None:
         for row in range(nrows):
             axes[row, 0].set_ylabel(row_names[row], fontsize='small')
+
+    _abundance_suptitle(fig, axes, abundance)
 
     if save:
         fig.savefig('../Images/compare_correlation_functions_n{:.2e}_'.format(abundance)
                     + str_identifier + _ratio_suffix(plot_ratio) + '.png',
                     bbox_inches='tight', transparent=True)
     plt.show()
+    if split:
+        return fig, axes, raxes
     return fig, axes
 
 
@@ -2739,6 +3468,9 @@ def _merge_events_one_file(f, mult_thresh):
         'z_prev_primary':      step_to_z[ts[prim] - 1].astype(np.float32),
         'z_prev_secondary':    step_to_z[ts[sec] - 1].astype(np.float32),
         'head_nmerge':         head_nmerge[h],
+        # every step with a TimeSlice node in this file (the MapLog output epochs); not
+        # per-event, so ``read_merge_events`` merges it across files rather than concatenating
+        'slice_steps':         np.unique(ts[nt == 3]).astype(np.int32),
         # one entry per TimeSlice node in the trees (``ep_`` = epoch): multiplicity / redshift
         # of the node and of the same MAP's previous logged node, and the MAP's final
         # multiplicity and total number of mergers
@@ -2802,6 +3534,8 @@ def read_merge_events(rdir, mult_thresh=100, nworkers=16, executor=None):
         events together cover every interval between consecutive logged states
     ``cosmology``
         dict (``H0``, ``Omega_M``, ``Omega_K``, ``Omega_DE``, ``w0``, ``wa``) from the maplog header
+    ``slice_steps``
+        sorted steps that have TimeSlice nodes (the MapLog output epochs), not per-event
     ``file``
         index of the source file, in sorted order
     """
@@ -2815,13 +3549,114 @@ def read_merge_events(rdir, mult_thresh=100, nworkers=16, executor=None):
     else:
         results = list(executor.map(worker, files))
     cosmology = results[0]['cosmology']
-    out = {k: np.concatenate([r[k] for r in results]) for k in results[0] if k != 'cosmology'}
+    out = {k: np.concatenate([r[k] for r in results]) for k in results[0]
+           if k not in ('cosmology', 'slice_steps')}
     out['cosmology'] = cosmology
+    out['slice_steps'] = np.unique(np.concatenate([r['slice_steps'] for r in results]))
     out['file'] = np.concatenate([np.full(len(r['redshift']), i, np.int32)
                                   for i, r in enumerate(results)])
     out['ep_file'] = np.concatenate([np.full(len(r['ep_z']), i, np.int32)
                                      for i, r in enumerate(results)])
     return out
+
+
+# per-event weights for ``merger_vrel_vs_z``: multiplicity of the secondary (the mass brought
+# in), the reduced mass m_s m_p / (m_s + m_p) (the KE dissipated is mu |dv|^2 / 2), or the
+# merged MAP's multiplicity
+_MERGER_WEIGHTS = {
+    'none':   lambda ev: np.ones(len(ev['vrel'])),
+    'sec':    lambda ev: ev['mult_sec'].astype(np.float64),
+    'mu':     lambda ev: (ev['mult_sec'].astype(np.float64) * ev['mult_primary']
+                          / (ev['mult_sec'].astype(np.float64) + ev['mult_primary'])),
+    'merged': lambda ev: ev['mult_merged'].astype(np.float64),
+}
+
+
+def merger_vrel_vs_z(rdir, steps_after=1, events=None, mult_thresh=1, nworkers=16,
+                     hist_window=2, min_events=20):
+    """Mass-weighted mean merger relative velocity at the MapLog timeslice redshifts.
+
+    The history file's ``v_merg_used / N_merg_used`` (what ``plot_vels`` draws) is the
+    exact |v_1 - v_2| at the moment of each merger, but averaged with every merger counted
+    once, and only its per-step sum is stored. The maplogs keep every merger with both
+    multiplicities, so they allow any weighting -- but a Merger node stores only the merged
+    velocity, not the relative one, so |dv| has to come from each progenitor's last logged
+    node (``read_merge_events``' ``vrel``). Those nodes are typically ~8 steps stale, and
+    the progenitors accelerate as they fall together, so using all mergers underestimates
+    |dv| (by ~40% at z < 0.5 in AbacusAurora_TNG300).
+
+    This uses only the mergers in the ``steps_after`` steps right after each timeslice:
+    for those both progenitors were logged at most ``steps_after`` steps before the merger
+    (at the timeslice itself, or later if they formed/merged since). That is a cut on time
+    only, not on mass, so the sample is a fair one of the mergers at that epoch. With
+    ``steps_after=1`` its unweighted mean is within a few % (slightly low) of the exact
+    history value at the same steps.
+
+    Parameters
+    ----------
+    rdir : str or Path
+        Run directory with ``maplogs/`` and ``history.asdf``.
+    steps_after : int
+        How many steps after each timeslice to include. More events, more staleness.
+    events : dict, optional
+        A ``read_merge_events`` result for this run (must have ``slice_steps``, so read
+        after 2026-12-02), to skip re-parsing the maplogs.
+    mult_thresh, nworkers :
+        Passed to ``read_merge_events``. ``mult_thresh=1`` walks every final MAP's tree,
+        i.e. every merger in the run.
+    hist_window : int
+        The exact history mean is averaged (event-weighted) over the history rows with
+        ``FullStepNumber`` within ``hist_window`` of the selected steps, since single
+        steps are noisy and the step bookkeeping of the two files can differ by one.
+    min_events : int
+        Timeslices with fewer selected mergers are dropped.
+
+    Returns
+    -------
+    dict of arrays, one entry per timeslice (sorted by increasing redshift):
+    ``z`` (median redshift of the selected mergers), ``N`` (number of mergers),
+    ``v_none`` / ``v_sec`` / ``v_mu`` / ``v_merged`` (maplog mean |dv| [km/s], unweighted /
+    weighted by the secondary's multiplicity / by the reduced mass / by the merged
+    multiplicity), ``v_hist`` (exact unweighted history mean around those steps), and
+    ``v_sec_corr`` / ``v_mu_corr`` / ``v_merged_corr`` = ``v_hist * v_<w> / v_none``: the
+    weighted mean rescaled by the exact-to-maplog ratio of the unweighted ones, which
+    cancels the remaining staleness bias if that bias does not depend on mass.
+    """
+    if events is None:
+        events = read_merge_events(rdir, mult_thresh=mult_thresh, nworkers=nworkers)
+    if 'slice_steps' not in events:
+        raise ValueError("`events` predates the slice_steps field; re-read with read_merge_events")
+    asdf_path = Path(rdir) / "history.asdf"
+    if not asdf_path.is_file():
+        raise FileNotFoundError(f"{asdf_path} not found; gather it first with "
+                                f"`python -m abacus.post.history {rdir}`")
+    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
+        mc = af['timing']['gfc_report']['map_collision']
+        names = mc['data_names']
+        d = np.asarray(mc['data'], dtype=np.float64).sum(axis=1)   # float64: float32 sums overflow
+        fs = np.asarray(af['state']['FullStepNumber'])
+    h_N, h_V = d[:, names['N_merg_used']], d[:, names['v_merg_used']]
+
+    step = events['step']
+    vrel = events['vrel'].astype(np.float64)
+    weights = {k: f(events) for k, f in _MERGER_WEIGHTS.items()}
+    out = {k: [] for k in ['z', 'N', 'v_hist'] + ['v_' + k for k in _MERGER_WEIGHTS]}
+    for s in events['slice_steps']:
+        sel = (step > s) & (step <= s + steps_after)
+        if sel.sum() < min_events:
+            continue
+        out['z'].append(np.median(events['redshift'][sel]))
+        out['N'].append(sel.sum())
+        for k, w in weights.items():
+            out['v_' + k].append(np.average(vrel[sel], weights=w[sel]))
+        rows = (fs > s - hist_window) & (fs <= s + steps_after + hist_window)
+        out['v_hist'].append(h_V[rows].sum() / h_N[rows].sum() if h_N[rows].sum() > 0 else np.nan)
+    out = {k: np.asarray(v) for k, v in out.items()}
+    for k in _MERGER_WEIGHTS:
+        if k != 'none':
+            out[f'v_{k}_corr'] = out['v_hist'] * out['v_' + k] / out['v_none']
+    order = np.argsort(out['z'])
+    return {k: v[order] for k, v in out.items()}
 
 
 def _merge_event_scatter(dir_tuples, quantities, labels, mult_thresh, nworkers, data,
@@ -3259,6 +4094,102 @@ def half_mass_redshift_primary(h):
     return 1.0 / out - 1.0
 
 
+def mean_specific_accretion_rate_primary(h):
+    """Time-averaged specific accretion rate [1/Gyr] along each MAP's main branch.
+
+    A history extractor for ``read_map_history_property``. The main (dominant)
+    branch runs from the head to the first Formation node (see
+    ``min_merger_ratio_primary``). For each pair of consecutive logged nodes on it
+    (older ``i+1``, newer ``i``), the multiplicity accreted in between is, as in
+    ``compare_accretion_rate``, ``Mf - M0`` with ``M0 = mult[i+1]`` and
+    ``Mf = mult[i]`` minus ``mult_sec[i]`` if node ``i`` is a Merger (the
+    secondary is merged, not accreted). Normalized by the multiplicity at the
+    start of the interval, the interval's specific rate is
+    ``(Mf - M0) / (M0 dt)``. The history mean weights intervals by duration
+    (logged nodes are unevenly spaced in time):
+
+        <rate> = sum_i (Mf - M0)_i / M0_i  /  sum_i dt_i
+
+    Can be negative (mass loss). NaN for a MAP with no interval of positive
+    duration (e.g. formed at this timeslice).
+    """
+    nt, ts, mult, msec = h['nt'], h['ts'], h['mult'].astype(float), h['mult_sec'].astype(float)
+    heads, ends = h['heads'], h['ends']
+    N = nt.shape[0]
+    t_node = h['t_step'][ts - 1]
+    node = np.arange(N)
+    k = np.searchsorted(heads, node, side='right') - 1           # head whose run could hold each node
+    valid = k >= 0
+    valid[valid] = node[valid] + 1 < ends[k[valid]]               # node and its older neighbour both in the run
+    j = np.minimum(node + 1, N - 1)
+    m0 = mult[j]
+    mf = mult - np.where(nt == 1, msec, 0.0)
+    dt = t_node - t_node[j]
+    valid &= (dt > 0) & (m0 > 0)
+    num = np.zeros(N + 1)                                         # +1 pad so a run ending at the last node is valid
+    den = np.zeros(N + 1)
+    num[:-1][valid] = (mf[valid] - m0[valid]) / m0[valid]
+    den[:-1][valid] = dt[valid]
+    tot_t = h['reduce_dominant_run'](np.add, den)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return np.where(tot_t > 0, h['reduce_dominant_run'](np.add, num) / tot_t, np.nan)
+
+def mean_accretion_rate_primary(h):
+    """Time-averaged accretion rate [multiplicity / Gyr] along each MAP's main branch.
+
+    A history extractor for ``read_map_history_property``. Same intervals as
+    ``mean_specific_accretion_rate_primary`` (consecutive logged main-branch nodes,
+    ``Mf - M0`` with the merged secondary removed at a Merger), not normalized:
+
+        <rate> = sum_i (Mf - M0)_i / sum_i dt_i      (dt in cosmic time)
+
+    i.e. the net accreted multiplicity over the branch's time span. Can be
+    negative; NaN for a MAP with no interval of positive duration.
+    """
+    nt, ts, mult, msec = h['nt'], h['ts'], h['mult'].astype(float), h['mult_sec'].astype(float)
+    heads, ends = h['heads'], h['ends']
+    N = nt.shape[0]
+    t_node = h['t_step'][ts - 1]
+    node = np.arange(N)
+    k = np.searchsorted(heads, node, side='right') - 1
+    valid = k >= 0
+    valid[valid] = node[valid] + 1 < ends[k[valid]]
+    j = np.minimum(node + 1, N - 1)
+    dm = mult - np.where(nt == 1, msec, 0.0) - mult[j]
+    dt = t_node - t_node[j]
+    valid &= dt > 0
+    num = np.zeros(N + 1)
+    den = np.zeros(N + 1)
+    num[:-1][valid] = dm[valid]
+    den[:-1][valid] = dt[valid]
+    tot_t = h['reduce_dominant_run'](np.add, den)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        return np.where(tot_t > 0, h['reduce_dominant_run'](np.add, num) / tot_t, np.nan)
+
+def mean_density_primary(h):
+    """Mean environmental (local DM) density of each final MAP over its main-branch history.
+
+    A history extractor for ``read_map_history_property``. Averages the maplog
+    ``density`` of the main-branch TimeSlice nodes, one per ``MapLogRedshifts``
+    epoch at which the MAP's main progenitor existed, the head (the current
+    timeslice) included. A plain mean over those epochs, as the elg-lrg mocks'
+    ``ram_int`` sums over its six. Merger nodes also carry a density but sit at
+    event times, so are left out, and Formation nodes store a PID instead.
+    A density stored as 0 (below 10, where abacus zeroes it) counts as 0.
+    Asks ``_history_one_file`` for the ``density`` column through ``fields``.
+    """
+    is_ts = h['nt'] == 3
+    dens = np.zeros(h['nt'].shape[0] + 1)            # +1 pad so a run ending at the last node is valid
+    cnt = np.zeros(h['nt'].shape[0] + 1)
+    dens[:-1][is_ts] = np.asarray(h['density'], np.float64)[is_ts]
+    cnt[:-1][is_ts] = 1.0
+    n = h['reduce_dominant_run'](np.add, cnt)
+    return h['reduce_dominant_run'](np.add, dens) / n   # n >= 1: the head is a TimeSlice node
+
+
+mean_density_primary.fields = ('density',)
+
+
 def merger_rate_primary(h):
     """Merger rate [1/Gyr] of each final MAP: the Poisson estimate over its main-branch mergers.
 
@@ -3281,7 +4212,7 @@ def merger_rate_primary(h):
         return np.where((n >= 2) & (span > 0), (n - 1) / span, np.nan)
 
 
-def _history_one_file(f, extractor):
+def _history_one_file(f, extractor, step=None):
     """Read one maplog file and evaluate ``extractor`` on its final-timeslice MAPs.
 
     Runs in a worker process (module-level so it pickles). ``extractor(h)``
@@ -3297,20 +4228,26 @@ def _history_one_file(f, extractor):
     dict of such arrays, for a multi-component property).
     """
     asdf.get_config().validate_on_read = False
-    tbl = read_asdf(f, load=['pos', 'mult', 'control', 'node_type', 'timestep', 'mult_sec'])
+    # extra per-node columns an extractor asks for via a ``fields`` attribute (e.g. 'density')
+    extra_keys = tuple(getattr(extractor, 'fields', ()))
+    tbl = read_asdf(f, load=['pos', 'mult', 'control', 'node_type', 'timestep', 'mult_sec', *extra_keys])
     meta = tbl.meta
     zg, tg = _cosmic_time_curve({k: float(meta[k]) for k in ('H0', 'Omega_M', 'Omega_K', 'Omega_DE', 'w0', 'wa')})
     return _history_from_stream(
         np.asarray(tbl['node_type']), np.asarray(tbl['timestep']).astype(np.int64),
         np.asarray(tbl['mult']).astype(np.int64), np.asarray(tbl['mult_sec']).astype(np.int64),
         np.asarray(tbl['pos']), np.asarray(meta['Step_to_Z']), extractor,
-        t_step=np.interp(np.asarray(meta['Step_to_Z']), zg, tg))
+        t_step=np.interp(np.asarray(meta['Step_to_Z']), zg, tg), step=step,
+        extra={k: np.asarray(tbl[k]) for k in extra_keys})
 
 
-def _history_from_stream(nt, ts, mult, msec, pos, step_to_z, extractor, t_step=None):
-    """Array-only core of ``_history_one_file`` (separate so it's testable without ASDF)."""
+def _history_from_stream(nt, ts, mult, msec, pos, step_to_z, extractor, t_step=None, step=None,
+                         extra=None):
+    """Array-only core of ``_history_one_file`` (separate so it's testable without ASDF).
+    ``step``: heads are the timeslice nodes of this step (default: the final one).
+    ``extra``: further per-node arrays (the extractor's ``fields``), added to ``h`` by name."""
     N = nt.shape[0]
-    final = int(ts[nt == 3].max())
+    final = int(ts[nt == 3].max()) if step is None else int(step)
     heads = np.flatnonzero((nt == 3) & (ts == final))
     next_form = np.minimum.accumulate(np.where(nt == 0, np.arange(N), N)[::-1])[::-1]
     assert np.all(next_form[heads] < N), "head without a Formation (truncated file?)"
@@ -3325,6 +4262,7 @@ def _history_from_stream(nt, ts, mult, msec, pos, step_to_z, extractor, t_step=N
     h = dict(nt=nt, ts=ts, mult=mult, mult_sec=msec, pos=pos, heads=heads, ends=ends,
              next_form=next_form, step_to_z=np.asarray(step_to_z), t_step=t_step,
              reduce_dominant_run=reduce_dominant_run)
+    h.update(extra or {})
     values = extractor(h)
     values = {k: np.asarray(v, dtype=float) for k, v in values.items()} \
              if isinstance(values, dict) else np.asarray(values, dtype=float)
@@ -3334,8 +4272,47 @@ def _history_from_stream(nt, ts, mult, msec, pos, step_to_z, extractor, t_step=N
             'step': final, 'redshift': float(step_to_z[final - 1])}
 
 
+def timeslice_property(maplog, field='density', step=None, name=None):
+    """Wrap one maplog head-node field at a timeslice as a ``MapHistoryProperty``.
+
+    For splitting MAPs on their *current* environment (``density``, ``vel_disp``,
+    ``rel_vel``, ...) rather than a history: those are stored on every TimeSlice
+    node, so no tree walk is needed -- the values are just the ``field`` column
+    of ``maplog``'s rows at ``step``, in the same order
+    ``subsample_correlation_functions`` selects them.
+
+    ``density`` is the local DM density from the ``DM_DensityKernelRadius_cMpc``
+    kernel (the same value the elg-lrg mocks' ``density_ep`` sidecars carry),
+    stored as a ufloat8_44 (~4% steps, and 0 where it was below 10), so it
+    takes only ~150 distinct values among the most massive MAPs: bins narrower
+    than a step can come out empty.
+
+    Parameters
+    ----------
+    maplog : dict from ``read_maplog_dir`` (node_type='timeslice') holding ``field``.
+    field : str, the maplog column to use.
+    step : int, the timeslice; None (default) for the last one in ``maplog``.
+    name : str, label for the property; defaults to ``field``.
+    """
+    if field not in maplog:
+        raise KeyError(f"maplog has no '{field}' column; read it with keys including '{field}'")
+    if step is None:
+        step = int(maplog['control'].max()) // 4
+    final = maplog['control'] == int(step) * 4 + 3
+    if not final.any():
+        raise ValueError(f"maplog has no TimeSlice rows at step {step}")
+    k = np.flatnonzero(np.asarray(maplog.get('step', [])) == int(step))
+    z = float(maplog['redshift'][k[0]]) if len(k) else float('nan')
+    return MapHistoryProperty(name=name or field,
+                              values=np.asarray(maplog[field][final], np.float64),
+                              step=int(step), redshift=z,
+                              mult=np.asarray(maplog['mult'][final]),
+                              pos=np.asarray(maplog['pos'][final], np.float32),
+                              source=str(maplog.get('source', '')))
+
+
 def read_map_history_property(mdir, extractor=min_merger_ratio_primary, name=None,
-                              nworkers=16, cache_dir=None, force=False, verbose=True):
+                              nworkers=16, cache_dir=None, force=False, verbose=True, step=None):
     """Evaluate a merger-history property for every final-timeslice MAP of a run.
 
     Parses each ``maplogs/*/maplog_z*_*.asdf`` file (in parallel, one task per
@@ -3355,11 +4332,18 @@ def read_map_history_property(mdir, extractor=min_merger_ratio_primary, name=Non
     ``<cache_dir>/history_<name>_<mdir.name>.pkl`` and reloaded on later calls
     (``force=True`` to rebuild). The cache key is the ``name``, not the extractor's
     code, so give a changed extractor a new ``name`` or pass ``force=True``.
+
+    ``step``: evaluate the MAPs of this timeslice step (``control == 4*step + 3``)
+    instead of the final one -- e.g. z=0.2 of a run that ends at z=0. Each such
+    node's main branch is the same contiguous run to the next Formation node.
+    The cache name gets a ``_step<step>`` suffix.
     """
     name = name or getattr(extractor, '__name__', 'property')
     cache_path = None
     if cache_dir is not None:
         safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', name)
+        if step is not None:
+            safe += '_step{}'.format(int(step))
         cache_path = Path(cache_dir) / 'history_{}_{}.pkl'.format(safe, Path(mdir).name)
         if not force and cache_path.is_file():
             if verbose:
@@ -3374,10 +4358,10 @@ def read_map_history_property(mdir, extractor=min_merger_ratio_primary, name=Non
         print(f'  [parsing]   {len(files)} maplog files of {mdir}')
     asdf.get_config().validate_on_read = False
     if nworkers == 1:
-        results = [_history_one_file(f, extractor) for f in files]
+        results = [_history_one_file(f, extractor, step) for f in files]
     else:
         with ProcessPoolExecutor(max_workers=nworkers) as ex:
-            results = list(ex.map(partial(_history_one_file, extractor=extractor), files))
+            results = list(ex.map(partial(_history_one_file, extractor=extractor, step=step), files))
     steps = {r['step'] for r in results}
     assert len(steps) == 1, "maplog files disagree on the final timeslice: {}".format(steps)
 
@@ -4063,7 +5047,7 @@ def compare_accretion_rate_vs_veldisp(dirs, labels=None, mult_min=100, nfiles=No
     return fig, axes, data
 
 
-def bin_subsamples(edges, fmt='.3g', quantity='x'):
+def bin_subsamples(edges, fmt='.3g', quantity='x', interval=False, open_ends=True):
     """Subsample spec splitting a property at ``edges``, for ``subsample_correlation_functions``.
 
     Bins are ``(lo, hi]`` with ``-inf``/``+inf`` on the ends, so a single edge
@@ -4071,22 +5055,37 @@ def bin_subsamples(edges, fmt='.3g', quantity='x'):
     fall in no bin. Returns a list of ``(label, selector)`` where ``selector``
     maps the value array to a boolean mask; write such a list by hand for any
     selection that isn't a simple binning.
+
+    ``interval=True`` labels each bin as ``$x \\in [lo,hi]$`` instead (``quantity``
+    is then set in math mode, with or without its own ``$``), with
+    ``-\\infty``/``\\infty`` for the open ends. ``open_ends=False`` drops the two
+    open bins, so ``edges`` lists every bin's bounds, and makes the first bin
+    closed on the left too (``[0, 2, 3]`` gives ``[0, 2]`` and ``(2, 3]``); a
+    repeated first edge, ``[0, 0, 0.1]``, gives a bin of exactly 0 then ``(0, 0.1]``.
     """
-    edges = [-np.inf] + [float(e) for e in np.atleast_1d(edges)] + [np.inf]
+    edges = [float(e) for e in np.atleast_1d(edges)]
+    if open_ends:
+        edges = [-np.inf] + edges + [np.inf]
+    q = quantity.strip('$')
     out = []
-    for lo, hi in zip(edges[:-1], edges[1:]):
-        if np.isinf(lo):
+    for i, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
+        closed_lo = (not open_ends) and i == 0
+        if interval:
+            lo_s = r'-\infty' if np.isinf(lo) else f'{lo:{fmt}}'
+            hi_s = r'\infty' if np.isinf(hi) else f'{hi:{fmt}}'
+            lab = f'${q}\\in[{lo_s},{hi_s}]$'
+        elif np.isinf(lo):
             lab = f'{quantity} $\\leq$ {hi:{fmt}}'
         elif np.isinf(hi):
             lab = f'{quantity} > {lo:{fmt}}'
         else:
             lab = f'{lo:{fmt}} < {quantity} $\\leq$ {hi:{fmt}}'
-        out.append((lab, partial(_in_bin, lo=lo, hi=hi)))
+        out.append((lab, partial(_in_bin, lo=lo, hi=hi, closed_lo=closed_lo)))
     return out
 
 
-def _in_bin(v, lo, hi):
-    return (v > lo) & (v <= hi)
+def _in_bin(v, lo, hi, closed_lo=False):
+    return ((v >= lo) if closed_lo else (v > lo)) & (v <= hi)
 
 
 def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, labels=None,
@@ -4097,7 +5096,8 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
                                     clo=0., chi=0.7,
                                     xscale='log', ylim=None, sharey=False, panel_size=(4.5, 3.5),
                                     save=False, str_identifier='',
-                                    cross=None, matter_pos_tuples=None):
+                                    cross=None, matter_pos_tuples=None,
+                                    overlay=False, subsample_colors=None, jackknife=None, lw=3):
     """Correlation functions of MAP subsamples split on a merger-history property.
 
     For every maplog, the final-timeslice MAPs are abundance-matched as in
@@ -4119,8 +5119,8 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
     maplog keeps one shade of that row's colormap (``cmaps``/``clo``/``chi``, as in
     ``compare_correlation_functions``); its full catalog is the thinner dashed
     curve of the same shade (a flat gray line at 1 under ``plot_ratio``). Legend
-    entries give each maplog's label and its subsample size out of the full
-    abundance-matched catalog; one gray dashed entry marks the full-catalog curves.
+    entries give each maplog's label; one gray dashed entry marks the full-catalog
+    curves. Subsample sizes are printed, and returned in ``data``, not shown.
 
     Parameters
     ----------
@@ -4149,8 +5149,8 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
     plot_ratio : bool
         Plot each subsample's xi divided by the full catalog's (so the full
         catalog is the line at 1) instead of ``r^2 xi``. Requires ``plot_full``.
-        The two are not independent samples, so the drawn error band, which treats
-        them as independent, overstates the uncertainty on the ratio.
+        With ``jackknife`` the ratio's error is taken cube by cube, so the
+        variance the subsample shares with the full catalog cancels.
     sharey : bool
         If True, panels in a row share one y-axis (limits from the row's tallest
         curve) and are packed with no gap; default False gives each its own range.
@@ -4168,13 +5168,31 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
     matter_pos_tuples : sequence of tuple of (N, 3) array, optional
         Same shape as ``maplog_tuples``; matter tracer positions [Mpc/h] for each
         maplog (e.g. ``read_subsample_dir(...)['pos']``). Required for ``cross='matter'``.
+    overlay : bool
+        If True, draw all subsamples in one panel per maplog (columns are then the
+        maplogs of a row, titled by ``labels``), colored by ``subsample_colors``;
+        the full catalog, if ``plot_full``, is one gray dashed curve.
+    subsample_colors : None, sequence of colors, or (cmap_name, lo, hi)
+        Colors of the subsamples under ``overlay``, in ``subsamples`` order. A
+        ``(cmap_name, lo, hi)`` tuple samples that colormap evenly from ``lo`` to
+        ``hi`` (e.g. ``('hsv', 0.7, 1.0)`` runs blue -> red). Default: tab10.
+    jackknife : None, int or (nx, ny, nz)
+        Sub-cube divisions for jackknife errors (see ``get_xi``), drawn as bands;
+        ratios to the full catalog are then taken cube by cube. None (default)
+        draws the curves with no error band (shot noise is not shown).
+    lw : float
+        Line width of the subsample curves (default 3); the full-catalog
+        reference curves are drawn at 0.6 * lw.
 
     Returns
     -------
     (fig, axes, data) : ``data[row][m]`` is a dict with ``'r'`` and, for each
-        subsample label plus ``'full'``, ``(xi, poisson, N)`` -- ``N`` the
-        number of MAPs in it -- so results can be re-plotted or saved.
+        subsample label plus ``'full'``, ``(xi, err, N)`` -- ``err`` the jackknife
+        error with ``jackknife``, else the shot noise (not drawn); ``N`` the
+        number of MAPs in it -- and ``'jk'``: label -> leave-one-out realizations
+        (``_xi_result``), or None without ``jackknife``.
     """
+    save, str_identifier = resolve_save(save, str_identifier)
     nrows = len(maplog_tuples)
     assert len(property_tuples) == nrows, "property_tuples must match maplog_tuples (rows)"
     for row, (mls, pps) in enumerate(zip(maplog_tuples, property_tuples)):
@@ -4196,8 +5214,10 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
             "cross='matter' needs matter_pos_tuples with one tuple per maplog tuple (row)"
 
     def _xi(pos, boxsize, pos2=()):
-        twopt = get_xi(pos, r_edges, boxsize, pos2=pos2, max_p=max_p, nthreads=nthreads)
-        return twopt.get_corr(return_sep=False), np.sqrt(twopt.D1D2.wcounts) / twopt.R1R2.wcounts
+        # Abacus box is centred on 0: label jackknife cubes in [0, BoxSize)
+        twopt = get_xi(pos, r_edges, boxsize, pos2=pos2, max_p=max_p, nthreads=nthreads,
+                       jackknife=jackknife, jackknife_shift=boxsize.value / 2)
+        return _xi_result(twopt, boxsize.value)
 
     data = []
     for row, (maplogs, props) in enumerate(zip(maplog_tuples, property_tuples)):
@@ -4220,9 +5240,10 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
             thresh = mult_thresh if mult_thresh is not None else \
                      get_threshold(mult, BoxSize, guess=1e1, abundance=abundance)
             above  = mult >= thresh
-            d = {'r': r}
+            d = {'r': r, 'jk': {}}
             matter = matter_pos_tuples[row][m] if cross == 'matter' else ()
-            d['full'] = (*_xi(pos[above], BoxSize, matter), int(above.sum()))
+            xi_, err_, d['jk']['full'] = _xi(pos[above], BoxSize, matter)
+            d['full'] = (xi_, err_, int(above.sum()))
             vals  = list(prop.values.values()) if isinstance(prop.values, dict) else [prop.values]
             n_nan = int(np.sum(above & ~np.all([np.isfinite(v) for v in vals], axis=0)))
             print(f"maplog_tuples[{row}][{m}]: {above.sum()} MAPs above threshold "
@@ -4232,44 +5253,81 @@ def subsample_correlation_functions(maplog_tuples, property_tuples, subsamples, 
                 sel = above & np.asarray(selector(prop.values), dtype=bool)
                 print(f"    {lab}: {sel.sum()} MAPs")
                 pos2 = pos[above] if cross == 'full' else matter
-                d[lab] = (*_xi(pos[sel], BoxSize, pos2), int(sel.sum()))
+                xi_, err_, d['jk'][lab] = _xi(pos[sel], BoxSize, pos2)
+                d[lab] = (xi_, err_, int(sel.sum()))
             row_data.append(d)
         data.append(row_data)
 
-    ncols = len(subsamples)
+    # overlay: one panel per maplog, all subsamples in it; else one panel per subsample
+    ncols = max(len(mls) for mls in maplog_tuples) if overlay else len(subsamples)
+    if overlay:
+        nsub = len(subsamples)
+        if subsample_colors is None:
+            sub_colors = [colormaps['tab10'](i % 10) for i in range(nsub)]
+        elif isinstance(subsample_colors, tuple) and len(subsample_colors) == 3 \
+                and isinstance(subsample_colors[0], str):
+            cm_name, lo_c, hi_c = subsample_colors
+            sub_colors = [colormaps[cm_name](f) for f in np.linspace(lo_c, hi_c, nsub)]
+        else:
+            sub_colors = list(subsample_colors)
+            assert len(sub_colors) == nsub, "subsample_colors needs one color per subsample"
     fig, axes = plt.subplots(nrows, ncols, sharex=True, sharey='row' if sharey else False,
                              squeeze=False,
                              figsize=(panel_size[0] * ncols, panel_size[1] * nrows))
     fig.subplots_adjust(hspace=0, wspace=0 if sharey else 0.3)
     ymax = np.zeros((nrows, ncols))
+
+    def _draw(ax, row, col, d, key, color, legend, full_color):
+        if plot_full and not plot_ratio and full_color is not None:
+            y_f, _ = _xi_plot_values(r, d['full'][0], d['full'][1])
+            ax.plot(r, y_f, '--', lw=0.6 * lw, color=full_color, alpha=0.6)
+            ymax[row, col] = max(ymax[row, col], np.nanmax(y_f))
+        xi, err, _ = d[key]
+        y, yerr = _xi_plot_values(r, xi, err, plot_ratio,
+                                  (*d['full'][:2], d['jk']['full']) if plot_ratio else None,
+                                  jk=d['jk'][key])
+        ax.plot(r, y, '-', lw=lw, color=color, label=legend)
+        if jackknife is not None:      # shot noise is not drawn
+            ax.fill_between(r, y - yerr, y + yerr, color=color, alpha=0.3)
+        else:
+            yerr = 0
+        if not plot_ratio:
+            ymax[row, col] = max(ymax[row, col], np.nanmax(y + yerr))
+
     for row, row_data in enumerate(data):
         cmap  = colormaps[cmaps[row % len(cmaps)]]
         fracs = clo + (chi - clo) * np.linspace(0, 1, max(len(row_data), 1))
+        if overlay:
+            for col in range(ncols):
+                ax = axes[row, col]
+                if col >= len(row_data):
+                    ax.set_visible(False)
+                    continue
+                d = row_data[col]
+                if plot_full and plot_ratio:
+                    ax.axhline(1.0, ls='--', lw=0.6 * lw, color='gray', label='all MAPs')
+                if plot_full and not plot_ratio:
+                    ax.plot([], [], '--', lw=0.6 * lw, color='gray', label='all MAPs')
+                for k, (lab, _) in enumerate(subsamples):
+                    _draw(ax, row, col, d, lab, sub_colors[k], lab,
+                          'gray' if k == 0 else None)
+                ax.set(xscale=xscale)
+                ax.grid()
+                ax.legend(fontsize='small')
+                if row == 0 and labels is not None:
+                    ax.set_title(labels[row][col])
+            continue
         for col, (lab, _) in enumerate(subsamples):
             ax = axes[row, col]
             if plot_full and plot_ratio:
-                ax.axhline(1.0, ls='--', lw=2, color='gray', label='all MAPs')
+                ax.axhline(1.0, ls='--', lw=0.6 * lw, color='gray', label='all MAPs')
             if plot_full and not plot_ratio:
                 # one proxy entry stands for every dashed full-catalog curve in the panel
-                ax.plot([], [], '--', lw=1.5, color='gray', label='all MAPs')
+                ax.plot([], [], '--', lw=0.6 * lw, color='gray', label='all MAPs')
             for m, d in enumerate(row_data):
                 color = cmap(fracs[m])
-                xi, poisson, n = d[lab]
-                n_full = d['full'][2]
-                # sim label, then this subsample's size out of the whole abundance-matched catalog
-                legend = f'{labels[row][m]} ' if labels is not None else ''
-                legend += f'(N={n} of {n_full})'
-                if plot_full and not plot_ratio:
-                    xi_f, poisson_f, _ = d['full']
-                    y_f, _ = _xi_plot_values(r, xi_f, poisson_f)
-                    ax.plot(r, y_f, '--', lw=1.5, color=color, alpha=0.6)
-                    ymax[row, col] = max(ymax[row, col], np.nanmax(y_f))
-                y, yerr = _xi_plot_values(r, xi, poisson, plot_ratio,
-                                          d['full'][:2] if plot_ratio else None)
-                ax.plot(r, y, '-', lw=2, color=color, label=legend)
-                ax.fill_between(r, y - yerr, y + yerr, color=color, alpha=0.3)
-                if not plot_ratio:
-                    ymax[row, col] = max(ymax[row, col], np.nanmax(y + yerr))
+                legend = labels[row][m] if labels is not None else None
+                _draw(ax, row, col, d, lab, color, legend, color)
             ax.set(xscale=xscale)
             ax.grid()
             ax.legend(fontsize='small')
@@ -4825,6 +5883,8 @@ def compare_correlation_functions_flamingo(maplog_tuples, redshifts, flamingo_sn
         for ax in axes[:, 0]:
             ax.set_ylabel(r'$\xi_{%s}/\xi_{%s,\rm FLAMINGO}$' % (type_str, type_str))
 
+    _abundance_suptitle(fig, axes, abundance)
+
     if save:
         fig.savefig('../Images/compare_correlation_functions_flamingo_n{:.2e}_'.format(abundance)
                     + str_identifier + _ratio_suffix(plot_ratio) + '.png',
@@ -4833,61 +5893,63 @@ def compare_correlation_functions_flamingo(maplog_tuples, redshifts, flamingo_sn
     return fig, axes
 
 
-def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
-                                        plot_tng2=False,
+def compare_crosscorrelation_functions(maplog_tuples, redshifts, labels=None,
+                                        plot_tng2=False, plot_tng1=False, plot_tng3=False,
                                         ztol=5e-3,
                                         rmin=2e-2, rmax=40.0, nbins=30, type_str='gm',
                                         abundance=5.01e-3, max_p=np.inf, nthreads=26,
                                         cmaps=('Blues_r', 'Greens_r', 'Purples_r', 'Oranges_r'),
-                                        clo=0., chi=0.7, panel_size=(4, 3),
+                                        clo=0., chi=0.7, panel_size=(6, 4.5),
                                         save=False, str_identifier='',
                                         map_default=None, default_label='',
                                         subsample_type='P8', tng_dm_max_p=1e7,
                                         plot_ratio=False, xscale='log',
                                         show_redshift_in_legend=False,
-                                        ylim=None, yticks=None):
+                                        ylim=None, yticks=None, jackknife=None, ratio_band='curve', lw=3):
     """Compare MAP x matter cross-correlation functions across runs on a shared grid.
 
     Identical in structure and behavior to ``compare_correlation_functions`` (same
     ``nrows x ncols`` grid, per-row colormap shading, shared axes, ``map_default``
-    gray-dashed reference, optional TNG overlay, ``save``/legend/title conventions)
-    except every curve is a cross-correlation with the matter field rather than an
-    autocorrelation:
+    gray-dashed reference, the same TNG options, abundance suptitle,
+    ``save``/legend/title conventions) except every curve is a cross-correlation
+    with the matter field rather than an autocorrelation:
 
     - MAP positions are drawn from the fair particle subsample (``subsamples/z*``,
       via ``read_subsample_dir``) instead of the MapLog tree, because the subsample
       also contains an unbiased fair sample of *all* particles to use as the matter
       tracer (see ``get_map_matter_xi``); the MapLog table alone has no such matter
-      field to cross with. Consequently each row's entries are run directories
-      (``mdir``), not pre-loaded ``read_maplog_dir`` dicts.
-    - The optional TNG overlay (``plot_tng2``) cross-correlates TNG300-2 galaxies
-      (stellar-mass-thresholded subhalos, as in ``compare_correlation_functions``)
-      against a downsampled set of TNG300-2 dark-matter particles obtained with
-      ``get_particle_pos_tng``. There is no ``plot_tng1`` option here: the TNG300-1
-      snapshot particle outputs are too large for the per-panel DM downsampling this
-      needs.
+      field to cross with. The maplogs passed in are only used to find each run's
+      directory (``_map_run_dir``: the header's ``OutputDirectory``, else
+      ``$ABACUS_OUTPUT_ROOT/<SimName>``), so the run must have written subsamples
+      (``DoSubsampleOutput``).
+    - Each TNG sample (see ``plot_tng2``) is cross-correlated against a
+      downsampled set of dark-matter particles (``get_particle_pos_tng``) from
+      the run its positions come from: the hydro run for hydro galaxies (its DM
+      particles only), the Dark run for Dark samples (all of its matter). So a
+      snapshot is usable only if that run's particle files are on disk.
 
     Parameters
     ----------
-    mdir_tuples : sequence of tuple of (str or Path)
-        One tuple per row; each tuple is a set of run directories (each containing
-        ``subsamples/z*/...``) to overplot. Every entry is drawn as a colored curve.
+    maplog_tuples : sequence of tuple of dict (or str / Path)
+        One tuple per row; each tuple is a set of ``read_maplog_dir`` outputs to
+        overplot, one colored curve each. A run directory may be given instead
+        of a maplog.
     redshifts : float or sequence of float
         Target redshift(s); one column per entry.
     labels : sequence of tuple of str, optional
-        Same shape as ``mdir_tuples``. ``labels[row][i]`` is prepended (before the
+        Same shape as ``maplog_tuples``. ``labels[row][i]`` is prepended (before the
         redshift) to the legend label of the corresponding run's curve.
-    plot_tng2 : bool
-        If True, also overplot the TNG300-2 galaxy x dark-matter cross-correlation
-        (red dashed) in every subplot, using the snapshot matched to the column's
-        redshift. Red is reserved for TNG, which is why it is absent from ``cmaps``.
-        Like ``map_default``, this depends only on the column (redshift), so it
-        is computed once per column and reused across rows rather than
-        recomputed in every subplot.
+    plot_tng2, plot_tng1, plot_tng3 : bool, int or {'match', 'Mpeak', 'Vpeak'}
+        TNG300-2 / -1 / -3 comparisons, exactly as in
+        ``compare_correlation_functions`` (``True``: hydro galaxies by stellar
+        mass; ``'Vpeak'``/``'Mpeak'``: the Dark run ranked on peak Vmax / mass;
+        ``'match'``: hydro galaxies at their hydro and matched-Dark positions;
+        with ``plot_ratio`` the highest value is the reference, strings counting
+        as 1). Each is computed once per column and reused across rows.
+        TNG300-1 has no particle files on disk, so ``plot_tng1`` raises.
     ztol : float
         Max redshift difference between a requested redshift and the closest
-        available TNG snapshot (only used when ``plot_tng2``); see
-        ``compare_correlation_functions``.
+        usable TNG snapshot; a larger gap raises.
     rmin, rmax, nbins : float, float, int
         Log-spaced separation binning (Mpc/h) for the pair counts.
     type_str : str
@@ -4895,15 +5957,15 @@ def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
         galaxy-matter, since every curve here is a cross-correlation).
     abundance : float
         Target number density (Mpc/h)^-3 used by ``get_threshold`` on MAP
-        multiplicity / TNG stellar mass.
+        multiplicity / the TNG ranking quantity.
     max_p, nthreads :
         Passed through to ``get_xi``.
     cmaps, clo, chi, panel_size, save, str_identifier :
         Same as ``compare_correlation_functions``.
-    map_default : str or Path, optional
-        A single run directory whose MAP x matter cross-correlation is drawn as a
-        gray dashed reference in every subplot. Its curve is computed once per
-        column and reused across rows.
+    map_default : dict or str or Path, optional
+        A single maplog (or run directory) whose MAP x matter cross-correlation
+        is drawn as a gray dashed reference in every subplot. Its curve is
+        computed once per column and reused across rows.
     default_label : str
         Legend label for the ``map_default`` gray dashed curve.
     show_redshift_in_legend : bool
@@ -4913,16 +5975,15 @@ def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
     subsample_type : str
         Subsample tag passed to ``read_subsample_dir`` (e.g. ``'P8'``).
     tng_dm_max_p : int
-        Max number of TNG300-2 dark-matter particles to downsample to per panel
-        (passed to ``get_particle_pos_tng``); only used when ``plot_tng2``.
+        Max number of TNG dark-matter particles to downsample to per run and
+        snapshot (passed to ``get_particle_pos_tng``).
     plot_ratio : bool
         If True, plot every curve as its ratio to a reference cross-correlation
         of that column instead of ``r^2 xi(r)`` next to it. The reference is the
-        TNG300-2 curve if ``plot_tng2`` is enabled; otherwise ``map_default`` is
-        used (as in ``compare_correlation_functions``). The reference curve itself
-        is drawn as a horizontal line at 1 instead of its own curve (with dotted
-        lines at 0.9/1.1 when it is ``map_default``). Requires ``plot_tng2`` or
-        ``map_default``.
+        TNG comparison picked as above; otherwise ``map_default`` (as in
+        ``compare_correlation_functions``). The reference curve itself is drawn
+        as a horizontal line at 1 (with dotted lines at 0.9/1.1 when it is
+        ``map_default``). Requires a TNG comparison or ``map_default``.
     xscale : {'log', 'linear'}
         Scale of the x-axis (separation ``r``).
     ylim : tuple (ymin, ymax), optional
@@ -4931,92 +5992,97 @@ def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
         be None to leave that end automatic.
     yticks : sequence of float, optional
         y tick locations applied to every panel (they share a y-axis).
+    jackknife : int or 3-tuple, optional
+        Error bands are drawn only with this (no shot-noise bands); jackknife error bands exactly as in
+        ``compare_correlation_functions`` (``(4, 4, 4)``: 64 sub-cubes; both the
+        tracer and the matter particles are labelled by cube). Ratios between
+        curves in the same box (MAPs, ``map_default``, TNG in a TNG300-size MAP
+        box) are taken cube by cube.
+    ratio_band : {'one', 'curve'}
+        As in ``compare_correlation_functions``: with ``plot_ratio``, shade each
+        curve's error band around the curve (default) or around 1.
+    lw : float
+        Line width of every curve and of the ratio reference line.
 
     Returns
     -------
     (fig, axes) : the Figure and the 2D ndarray of Axes.
     """
+    save, str_identifier = resolve_save(save, str_identifier)
     redshifts = np.atleast_1d(redshifts).astype(float)
-    nrows = len(mdir_tuples)
+    nrows = len(maplog_tuples)
     ncols = len(redshifts)
 
     if labels is not None:
-        assert len(labels) == nrows, "labels must have one tuple per run tuple (row)"
-        for row, (dirs, labs) in enumerate(zip(mdir_tuples, labels)):
-            assert len(labs) == len(dirs), \
-                "labels[{}] must match the number of run directories in row {}".format(row, row)
+        assert len(labels) == nrows, "labels must have one tuple per maplog tuple (row)"
+        for row, (mls, labs) in enumerate(zip(maplog_tuples, labels)):
+            assert len(labs) == len(mls), \
+                "labels[{}] must match the number of maplogs in row {}".format(row, row)
+
+    # every run directory is resolved up front, so a missing one fails before
+    # any (slow) pair counting
+    run_dirs = [[_map_run_dir(ml) for ml in mls] for mls in maplog_tuples]
+    default_dir = _map_run_dir(map_default) if map_default is not None else None
 
     r_edges = np.logspace(np.log10(rmin), np.log10(rmax), nbins + 1)
     r       = r_edges[:-1] + np.diff(r_edges) / 2.0
 
-    # only TNG300-2: TNG300-1's snapshot particle outputs are too large for the
-    # per-panel dark-matter downsampling this cross-correlation needs
-    tng_specs = []
-    if plot_tng2:
-        tng_specs.append((TNG300_2_BASEPATH, 'TNG300-2', dict(color='red', ls='--')))
+    # tng_src: overlay key -> (mode, hydro basePath, dark basePath); see _tng_overlay_specs
+    tng_specs, tng_src, tng_prio = _tng_overlay_specs(
+        dict(plot_tng2=plot_tng2, plot_tng1=plot_tng1, plot_tng3=plot_tng3))
 
     if plot_ratio and not tng_specs and map_default is None:
-        raise ValueError("plot_ratio=True requires plot_tng2 or map_default to provide "
-                         "the reference cross-correlation function")
-    ref_basePath = tng_specs[0][0] if tng_specs else None
+        raise ValueError("plot_ratio=True requires a TNG comparison (plot_tng2/plot_tng1/"
+                         "plot_tng3) or map_default to provide the reference")
+    ref_key = max(tng_prio)[2] if tng_prio else None
     # with no TNG overlay, the ratio is taken to map_default instead
     ratio_uses_default = plot_ratio and not tng_specs
 
-    # resolve each column redshift to a TNG snapshot (within ztol of an available one)
-    star_type = il.snapshot.partTypeNum('star') if tng_specs else None
-    tng_col_snap = {}  # basePath -> array of snapnos, one per column
-    for basePath, _, _ in tng_specs:
-        tng_snapnos, tng_zs = get_available_tng_snapshots(basePath)
-        col_snap = np.empty(ncols, dtype=int)
-        for col, z_req in enumerate(redshifts):
-            k = np.argmin(np.abs(tng_zs - z_req))
-            if abs(tng_zs[k] - z_req) > ztol:
-                raise ValueError(
-                    "requested redshift {:.3f} has no TNG snapshot within {:g} "
-                    "(2 decimal places); available TNG redshifts for {} are {}".format(
-                        z_req, ztol, basePath, ', '.join('{:.2f}'.format(z) for z in tng_zs)))
-            col_snap[col] = int(tng_snapnos[k])
-        tng_col_snap[basePath] = col_snap
+    # resolve each column redshift to a TNG snapshot that also has the matter
+    # run's particles (within ztol of an available one)
+    tng_col_snap, _ = _tng_col_snapshots(tng_src, redshifts, ztol, need_particles=True,
+                                         strict=True)
 
     # The gray dashed reference (map_default) is the single result everything is
     # compared against. Its cross-correlation depends only on the column redshift,
     # so compute it once per column here and reuse it across all rows.
-    default_xi = default_poisson = None
-    if map_default is not None:
+    default_xi = default_poisson = default_jk = None
+    if default_dir is not None:
         default_xi      = [None] * ncols
         default_poisson = [None] * ncols
+        default_jk      = [None] * ncols
         for col, z_req in enumerate(redshifts):
-            default_xi[col], default_poisson[col] = get_map_matter_xi(
-                map_default, z_req, r_edges, abundance=abundance,
-                max_p=max_p, nthreads=nthreads, subsample_type=subsample_type)
+            res = get_map_matter_xi(
+                default_dir, z_req, r_edges, abundance=abundance,
+                max_p=max_p, nthreads=nthreads, subsample_type=subsample_type, jackknife=jackknife)
+            default_xi[col], default_poisson[col] = res[0], res[1]
+            default_jk[col] = res[2] if len(res) > 2 else None
 
     # Each TNG comparison also depends only on the column redshift (not the
     # row), so compute its cross-correlation once per column here and reuse
     # it across all rows rather than recomputing it in every subplot.
-    tng_xi = {}  # basePath -> [(xi_tng, poisson_tng), ...] one per column
-    for basePath, _, _ in tng_specs:
+    tng_xi = {}         # key -> [(xi_tng, poisson_tng), ...] one per column
+    matched_cache = {}  # shares the hydro->Dark matching between a 'match' pair's two curves
+    dm_cache = {}       # (matter run, snap) -> downsampled DM positions, shared across samples
+    for key, (mode, hydro_path, dark_path) in tng_src.items():
         col_xi = [None] * ncols
         for col in range(ncols):
-            sn           = int(tng_col_snap[basePath][col])
-            tng_subhalos = load_tng_subhalos(basePath, sn)
-            m_tng        = tng_subhalos['SubhaloMassType'][:, star_type]  # 1e10 Msun
-            # native TNG box size (header is ckpc/h, SubhaloPos is scaled to Mpc/h)
-            tng_boxsize  = il.groupcat.loadHeader(basePath, sn)['BoxSize'] / 1e3 * u.Mpc
-            tng_thresh   = get_threshold(m_tng, tng_boxsize, guess=1e-3, abundance=abundance)
-            msk_tng      = m_tng >= tng_thresh
-            tng_dm_pos   = get_particle_pos_tng(basePath, sn, 'dm', max_p=tng_dm_max_p)
-            twopt        = get_xi(tng_subhalos['SubhaloPos'][msk_tng, :], r_edges,
-                                  tng_boxsize, pos2=tng_dm_pos, max_p=max_p, nthreads=nthreads)
-            xi_tng       = twopt.get_corr(return_sep=False)
-            poisson_tng  = np.sqrt(twopt.D1D2.wcounts) / twopt.R1R2.wcounts
-            col_xi[col] = (xi_tng, poisson_tng)
-        tng_xi[basePath] = col_xi
+            sn = int(tng_col_snap[key][col])
+            pos_tng, tng_boxsize = _tng_sample_positions(mode, hydro_path, dark_path, sn,
+                                                         abundance, matched_cache)
+            mk = (_tng_matter_path(mode, hydro_path, dark_path), sn)
+            if mk not in dm_cache:
+                dm_cache[mk] = get_particle_pos_tng(mk[0], sn, 'dm', max_p=tng_dm_max_p)
+            twopt        = get_xi(pos_tng, r_edges, tng_boxsize, pos2=dm_cache[mk],
+                                  max_p=max_p, nthreads=nthreads, jackknife=jackknife)
+            col_xi[col]  = _xi_result(twopt, tng_boxsize.value)   # (xi, err, jk)
+        tng_xi[key] = col_xi
 
     fig, axes = plt.subplots(nrows, ncols, sharex=True, sharey=True, squeeze=False,
                              figsize=(panel_size[0] * ncols, panel_size[1] * nrows))
     fig.subplots_adjust(wspace=0, hspace=0)
 
-    for row, mdirs in enumerate(mdir_tuples):
+    for row, mdirs in enumerate(run_dirs):
         cmap   = colormaps[cmaps[row % len(cmaps)]]
         n_dir  = len(mdirs)  # curves drawn from the colormap
         # one shade per run, held constant across the columns
@@ -5024,44 +6090,50 @@ def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
         for col, z_req in enumerate(redshifts):
             ax = axes[row][col]
             if ratio_uses_default:
-                ref = (default_xi[col], default_poisson[col])
+                ref = (default_xi[col], default_poisson[col], default_jk[col])
             else:
-                ref = tng_xi[ref_basePath][col] if plot_ratio else None
+                ref = tng_xi[ref_key][col] if plot_ratio else None
             z_suffix = f' (z={z_req:.3f})' if show_redshift_in_legend else ''
 
             # gray dashed reference, precomputed once per column
-            if map_default is not None:
+            if default_dir is not None:
                 if ratio_uses_default:
                     # ratio-to-itself is exactly 1: draw a flat reference line
-                    ax.axhline(1.0, ls='--', lw=2, color='gray', label=default_label + z_suffix)
+                    ax.axhline(1.0, ls='--', lw=lw, color='gray', label=default_label + z_suffix)
                     ax.axhline(0.9, ls=':', lw=2.5, color='gray', alpha=0.8)
                     ax.axhline(1.1, ls=':', lw=2.5, color='gray', alpha=0.8)
                 else:
                     xi_d, poisson_d = default_xi[col], default_poisson[col]
-                    y_d, yerr_d = _xi_plot_values(r, xi_d, poisson_d, plot_ratio, ref)
-                    ax.plot(r, y_d, '--', lw=2, color='gray', label=default_label + z_suffix)
-                    ax.fill_between(r, y_d - yerr_d, y_d + yerr_d, color='gray', alpha=0.3)
+                    y_d, yerr_d = _xi_plot_values(r, xi_d, poisson_d, plot_ratio, ref,
+                                                  jk=default_jk[col])
+                    ax.plot(r, y_d, '--', lw=lw, color='gray', label=default_label + z_suffix)
+                    if jackknife is not None:   # shot-noise bands are not drawn
+                        _draw_xi_band(ax, r, y_d, yerr_d, 'gray', plot_ratio, ratio_band)
 
             for m, mdir in enumerate(mdirs):
-                xi, poisson = get_map_matter_xi(mdir, z_req, r_edges, abundance=abundance,
-                                                max_p=max_p, nthreads=nthreads,
-                                                subsample_type=subsample_type)
+                res = get_map_matter_xi(mdir, z_req, r_edges, abundance=abundance,
+                                        max_p=max_p, nthreads=nthreads,
+                                        subsample_type=subsample_type, jackknife=jackknife)
+                xi, poisson = res[0], res[1]
+                jk = res[2] if len(res) > 2 else None
                 label = (str(labels[row][m]) if labels is not None else '') + z_suffix
                 color = cmap(fracs[m])
-                y, yerr = _xi_plot_values(r, xi, poisson, plot_ratio, ref)
-                ax.plot(r, y, '-', lw=2, color=color, label=label)
-                ax.fill_between(r, y - yerr, y + yerr, color=color, alpha=0.3)
+                y, yerr = _xi_plot_values(r, xi, poisson, plot_ratio, ref, jk=jk)
+                ax.plot(r, y, '-', lw=lw, color=color, label=label)
+                if jackknife is not None:   # shot-noise bands are not drawn
+                    _draw_xi_band(ax, r, y, yerr, color, plot_ratio, ratio_band)
 
-            # --- optional TNG: galaxies cross dark matter, precomputed once
+            # --- optional TNG samples cross dark matter, precomputed once
             # per column above and reused across rows ---
-            for basePath, tng_label, style in tng_specs:
-                xi_tng, poisson_tng = tng_xi[basePath][col]
-                if plot_ratio and basePath == ref_basePath:
-                    ax.axhline(1.0, lw=2, label=tng_label, **style)
+            for key, tng_label, style in tng_specs:
+                xi_tng, poisson_tng, jk_tng = tng_xi[key][col]
+                if plot_ratio and key == ref_key:
+                    ax.axhline(1.0, lw=lw, label=tng_label, **style)
                     continue
-                y_t, yerr_t = _xi_plot_values(r, xi_tng, poisson_tng, plot_ratio, ref)
-                ax.plot(r, y_t, lw=2, label=tng_label, **style)
-                ax.fill_between(r, y_t - yerr_t, y_t + yerr_t, color=style['color'], alpha=0.3)
+                y_t, yerr_t = _xi_plot_values(r, xi_tng, poisson_tng, plot_ratio, ref, jk=jk_tng)
+                ax.plot(r, y_t, lw=lw, label=tng_label, **style)
+                if jackknife is not None:   # shot-noise bands are not drawn
+                    _draw_xi_band(ax, r, y_t, yerr_t, style['color'], plot_ratio, ratio_band)
 
             ax.set(xscale=xscale)
             ax.grid()
@@ -5085,6 +6157,8 @@ def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
     if yticks is not None:
         axes[0, 0].set_yticks(yticks)
 
+    _abundance_suptitle(fig, axes, abundance)
+
     if save:
         fig.savefig('../Images/compare_crosscorrelation_functions_n{:.2e}_'.format(abundance)
                     + str_identifier + _ratio_suffix(plot_ratio) + '.png',
@@ -5095,7 +6169,7 @@ def compare_crosscorrelation_functions(mdir_tuples, redshifts, labels=None,
 
 def apply_zspace_poles(pos, vel, BoxSize, z, smu_edges, ells=(0, 2, 4),
                        H0=67.74, Omega_M=0.3089, Omega_DE=0.6911,
-                       max_p=np.inf, nthreads=26):
+                       max_p=np.inf, nthreads=26, jackknife=None, jackknife_shift=0.):
     """Apply line-of-sight (z) redshift-space distortions and project to multipoles.
 
     Mirrors the "projected" cells of analysis.ipynb: the peculiar z-velocity is
@@ -5107,14 +6181,33 @@ def apply_zspace_poles(pos, vel, BoxSize, z, smu_edges, ells=(0, 2, 4),
     matching the ``HubbleNow`` based shift used in the notebook.
 
     Returns ``(s, poles)`` where ``poles`` has shape ``(len(ells), nbins)``.
+
+    With ``jackknife`` (sub-cube divisions, as in ``get_xi``; ``jackknife_shift`` is passed
+    through, ``BoxSize / 2`` for an Abacus box centred on 0), returns ``(s, poles, err, jk)``
+    instead: ``err`` the per-bin jackknife error of each multipole (same shape as ``poles``) and
+    ``jk`` one dict per multipole in the form ``_xi_result`` gives (``reals``: the leave-one-out
+    multipoles, ``labels``, ``box``), so ratios to another curve can be taken cube by cube.
+    The cubes are assigned from the redshift-space positions.
     """
     Hz = H0 * np.sqrt((1.0 + z)**3 * Omega_M + Omega_DE)  # km/s/Mpc
     h  = H0 / 100.0
     x  = np.copy(pos)
     x[:, 2] += vel[:, 2]* (1.0+z) / Hz * h #convert to comoving 
-    twopt = get_xi(x, smu_edges, BoxSize, mode='smu', max_p=max_p, nthreads=nthreads)
+    twopt = get_xi(x, smu_edges, BoxSize, mode='smu', max_p=max_p, nthreads=nthreads,
+                   jackknife=jackknife, jackknife_shift=jackknife_shift)
     s, poles = project_to_multipoles(twopt, ells=ells, return_sep=True, return_cov=False)
-    return s, poles
+    if jackknife is None:
+        return s, poles
+    # every leave-one-out realization projected onto the same multipoles (cubes holding no
+    # object have none, so iterate over pycorr's labels, as in _xi_result)
+    labels = np.asarray(twopt.realizations)
+    reals = np.array([project_to_multipoles(twopt.realization(i), ells=ells, return_sep=False,
+                                            return_cov=False) for i in labels])   # (n, nells, nbins)
+    n = twopt.nrealizations
+    err = np.sqrt((n - 1) / n * ((reals - reals.mean(0)) ** 2).sum(0))
+    box = float(np.atleast_1d(getattr(BoxSize, 'value', BoxSize))[0])
+    jk = [dict(reals=reals[:, e], labels=labels, box=box) for e in range(len(ells))]
+    return s, poles, err, jk
 
 
 def read_gm_dict_for_maplog(maplog, redshift,
@@ -5176,7 +6269,7 @@ def map_rsd_velocity(maplog, msk, gm_dict=None):
 
 def get_map_zspace_poles(maplog, timestep, smu_edges, z, ells=(0, 2, 4),
                          abundance=5.01e-3, H0=67.74, Omega_M=0.3089,
-                         Omega_DE=0.6911, max_p=np.inf, nthreads=26, gm_dict=None):
+                         Omega_DE=0.6911, max_p=np.inf, nthreads=26, gm_dict=None, jackknife=None):
     """Redshift-space MAP multipoles for one maplog at one timeslice timestep.
 
     Like ``get_map_xi`` but, instead of the real-space monopole, selects the
@@ -5194,7 +6287,10 @@ def get_map_zspace_poles(maplog, timestep, smu_edges, z, ells=(0, 2, 4),
     MAPs instead use their reported ``vel`` and only centrals use ``vel_dm`` (see
     ``map_rsd_velocity``).
 
-    Returns ``(s, poles)`` with ``poles`` of shape ``(len(ells), nbins)``.
+    Returns ``(s, poles)`` with ``poles`` of shape ``(len(ells), nbins)``; with
+    ``jackknife``, ``(s, poles, err, jk)`` as from ``apply_zspace_poles`` (cubes labelled
+    after shifting the Abacus box, centred on 0, by half a box, as in ``get_map_xi``, so they
+    are the same regions as in TNG).
     """
     BoxSize   = maplog['header']['BoxSize'] * u.Mpc
     timeslice = maplog['control'] == int(timestep) * 4 + 3
@@ -5206,7 +6302,8 @@ def get_map_zspace_poles(maplog, timestep, smu_edges, z, ells=(0, 2, 4),
     return apply_zspace_poles(maplog['pos'][msk, :], vel_rsd,
                               BoxSize, z, smu_edges, ells=ells, H0=H0,
                               Omega_M=Omega_M, Omega_DE=Omega_DE,
-                              max_p=max_p, nthreads=nthreads)
+                              max_p=max_p, nthreads=nthreads,
+                              jackknife=jackknife, jackknife_shift=BoxSize.value / 2)
 
 
 def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
@@ -5221,7 +6318,11 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
                                           clo=0., chi=0.7, panel_size=(4, 3),
                                           save=False, str_identifier='',
                                           map_default=None, default_label='',
-                                          plot_ratio=False, xscale='log', gm_template=None):
+                                          plot_ratio=False, xscale='log', cen_sat_split=False,
+                                          cen_vel='dm', sat_vel='map', halo_radius='Group_R_TopHat200',
+                                          tie_tol=0.05, matches=None, gm_template=None,
+                                          jackknife=None, ratio_band='curve', ratio_panel=True,
+                                          main_band=True, lw=2, ylim=None, yticks=None):
     """Compare MAP redshift-space multipole correlation functions on a shared grid.
 
     Identical in operation to ``compare_correlation_functions`` -- same row/column
@@ -5234,9 +6335,9 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
     Following the "projected" cells of analysis.ipynb, each catalog's peculiar
     z-velocity is mapped to a line-of-sight comoving shift before correlating in
     ``(s, mu)`` mode and projecting onto Legendre polynomials (see
-    ``apply_zspace_poles``). Each subplot draws ``s^2 * xi_ell(s)``. (No Poisson
-    band is drawn, since the multipole projection of a single realization carries
-    no per-bin Poisson estimate.)
+    ``apply_zspace_poles``). Each subplot draws ``s^2 * xi_ell(s)``. Error bands are
+    drawn only with ``jackknife``: each multipole is then also measured with every
+    sub-cube left out, and ratios and differences are taken cube by cube.
 
     For MAP catalogs, the RSD shift uses a dark-matter velocity estimate rather
     than the MAP node's own velocity: ``vel_dm = vel_map + rel_vel_vector``,
@@ -5245,16 +6346,20 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
     ``get_map_zspace_poles``). TNG galaxies (when ``plot_tng``) keep using their
     own ``SubhaloVel``, since TNG has no analogous MAP/DM split.
 
-    If ``gm_template`` is given (e.g. ``'../Images/{sim}_tng/gm_dict_z{z:.3f}.pkl'``,
-    the ``match_maps_to_tng`` output; each maplog's ``header['SimName']`` fills
-    ``{sim}`` and the column redshift ``{z}``), MAPs are split into centrals and
-    satellites with it (``map_satellite_mask``, as in ``make_HOD_plot``): only
-    centrals are shifted with the dark-matter velocity estimate; satellites use
-    their reported velocity. Maplogs then need ``compute_pids=True``. TNG
-    galaxies are unaffected.
+    With ``cen_sat_split``, MAPs are split into centrals and satellites with the
+    MAP -> TNG halo assignment of ``map_tng_hod.match_maps_to_tng_halos`` (each MAP to
+    the halo of ``basePath`` at the column's snapshot with the smallest
+    ``|dx| / R_halo``; the highest-multiplicity MAP of a halo is its central), and
+    centrals are shifted with ``cen_vel``, satellites with ``sat_vel`` (see
+    ``map_tng_hod.map_rsd_velocities``: ``'dm'`` the local dark-matter estimate,
+    ``'map'`` the MAP's own velocity, ``'halo'`` the assigned halo's velocity). The
+    sample is then the top ``abundance * V`` MAPs by multiplicity. TNG galaxies are
+    unaffected.
 
-    Returns ``(figs, axes_list)``: lists with one entry per multipole, each entry
-    the ``(fig, axes)`` pair for that multipole's grid.
+    Returns ``(figs, axes_list)``: lists with one entry per multipole, the figure and
+    its ``(nrows, ncols)`` axes. With ``plot_ratio`` and ``ratio_panel``,
+    ``(figs, axes_list, ratio_axes_list)``: ``axes_list`` the ``s^2 xi_ell`` panels,
+    ``ratio_axes_list`` the ratio panels below them.
 
     Parameters
     ----------
@@ -5266,26 +6371,83 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
         entry. Default ``(0, 2, 4)`` (the first three even multipoles).
     H0, Omega_M, Omega_DE : float
         Cosmology used to evaluate ``H(z)`` for the RSD shift (km/s/Mpc for H0).
-    plot_ratio : bool
-        If True, plot every curve as its ratio to the TNG300 multipole of that
-        column/multipole instead of ``s^2 xi_ell(s)`` next to it. The TNG curve
-        is then drawn as a horizontal line at 1 instead of its own curve.
-        Requires ``plot_tng=True``. Note ratios of the ``ell>0`` multipoles can
-        blow up near their zero crossings.
+    plot_ratio : {0, 1, 2}
+        1 (or True): show every curve's ratio to the reference multipole of that
+        column -- the TNG300 one with ``plot_tng``, else ``map_default``'s -- which
+        is drawn as a line at 1. 2: the square root of that ratio. Where it goes is
+        set by ``ratio_panel``. Note ratios of the ``ell>0`` multipoles blow up near
+        their zero crossings.
+    jackknife : int or 3-tuple, optional
+        As in ``compare_correlation_functions``: error bands are drawn only with this
+        (e.g. ``(4, 4, 4)``), and are jackknife errors over sub-cubes of the box. MAP
+        cubes are labelled in TNG's frame, so ratios and differences between MAPs,
+        ``map_default`` and TNG are taken cube by cube. Costs one projection per cube.
+    ratio_band : {'curve', 'one'}
+        As in ``compare_correlation_functions``: shade the ratio's error around the
+        ratio itself, or around 1.
+    ratio_panel : bool
+        As in ``compare_correlation_functions``. With ``plot_ratio`` (default True):
+        every row keeps its ``s^2 xi_ell`` panel and gets the ratio in a panel a third
+        as tall underneath, with dotted lines at +/-10%. False: the ratio replaces the
+        ``s^2 xi_ell`` panel.
+    main_band : {True, False, 'diff'}
+        As in ``compare_correlation_functions``: bands in the ``s^2 xi_ell`` panels
+        (with ``jackknife``). True: each curve's own error. False: none. ``'diff'``:
+        around every curve but the ratio reference (drawn bare),
+        ``s^2 sigma(xi_ell - xi_ell,ref)``, taken cube by cube. Requires ``plot_ratio``.
+        The ratio's bands are always drawn.
+    lw : float
+        Line width of every curve and of the ratio reference line.
+    ylim : (lo, hi) or {ell: (lo, hi)}, optional
+        y-limits of the ratio panels (of every panel without ``plot_ratio``), for
+        every multipole or per multipole. Default with ``plot_ratio``: (0.8, 1.2)
+        for ``ell=0`` and (0.5, 1.5) for higher ``ell`` (0.9-1.1 and 0.7-1.3 for
+        ``plot_ratio=2``); otherwise automatic, rows sharing a y-axis.
+    yticks : sequence of float, optional
+        y-ticks of the same panels. Default with ``plot_ratio``: three, symmetric
+        about 1, inside the limits.
     xscale : {'log', 'linear'}
         Scale of the x-axis (separation ``s``).
+    cen_sat_split : bool
+        Split the MAPs into centrals and satellites with the halo assignment (see
+        above). False (default): every MAP uses the dark-matter velocity estimate.
+    cen_vel, sat_vel : {'dm', 'map', 'halo'}
+        Velocity of centrals / satellites for the RSD shift with ``cen_sat_split``.
+        The defaults (``'dm'``, ``'map'``) are the analysis.ipynb convention.
+    halo_radius, tie_tol :
+        Passed to ``load_tng_halos`` / ``match_maps_to_tng_halos``.
+    matches : dict, optional
+        Halo assignments to reuse, keyed ``(row, i, col)`` for ``maplog_tuples[row][i]``
+        at column ``col`` and ``('default', col)`` for ``map_default`` -- e.g.
+        ``{(0, 0, 0): map_halo_match}`` for a match already made in the notebook. Each
+        must be against ``basePath`` at that column's snapshot. Missing ones are
+        computed and added to the dict in place, so passing an empty dict keeps them
+        for the next call.
+    gm_template :
+        Removed (the old ``gm_dict`` pickles); raises. Use ``cen_sat_split=True``.
 
     See ``compare_correlation_functions`` for the remaining shared parameters.
     """
+    save, str_identifier = resolve_save(save, str_identifier)
     redshifts = np.atleast_1d(redshifts).astype(float)
     ells      = tuple(ells)
     nrows = len(maplog_tuples)
     ncols = len(redshifts)
     nells = len(ells)
 
-    if plot_ratio and not plot_tng:
-        raise ValueError("plot_ratio=True requires plot_tng=True to provide the "
-                         "reference TNG300 multipoles")
+    if gm_template is not None:
+        raise ValueError("gm_template has been removed: pass cen_sat_split=True to split centrals and "
+                         "satellites with the MAP -> TNG halo assignment (match_maps_to_tng_halos)")
+    if matches is None:
+        matches = {}
+    if plot_ratio and not plot_tng and map_default is None:
+        raise ValueError("plot_ratio requires plot_tng=True or map_default to provide the "
+                         "reference multipoles")
+    if main_band not in (True, False, 'diff'):
+        raise ValueError(f"main_band must be True, False or 'diff', got {main_band!r}")
+    if main_band == 'diff' and not plot_ratio:
+        raise ValueError("main_band='diff' needs a reference curve to difference against: set plot_ratio")
+    ratio_uses_default = bool(plot_ratio) and not plot_tng
 
     if labels is not None:
         assert len(labels) == nrows, "labels must have one tuple per maplog tuple (row)"
@@ -5299,8 +6461,8 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
 
     # resolve each column redshift to a TNG snapshot (within ztol of an available one)
     tng_col_snap = tng_col_z = None
-    if plot_tng:
-        star_type           = il.snapshot.partTypeNum('star')
+    star_type = il.snapshot.partTypeNum('star')
+    if plot_tng or cen_sat_split:
         tng_snapnos, tng_zs = get_available_tng_snapshots(basePath)
         tng_col_snap        = np.empty(ncols, dtype=int)
         tng_col_z           = np.empty(ncols)
@@ -5314,26 +6476,55 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
             tng_col_snap[col] = int(tng_snapnos[k])
             tng_col_z[col]    = tng_zs[k]
 
+    halos_col = {}
+
+    def _with_err(res):
+        """``(s, poles, err, jk)`` from ``apply_zspace_poles``; without jackknife a zero
+        ``err`` and no realizations (no band is drawn then)."""
+        if len(res) == 4:
+            return res
+        return res[0], res[1], np.zeros_like(res[1]), [None] * len(ells)
+
+    def _poles(maplog, key, col, z_req):
+        """(s, poles, err, jk) of one maplog at one column, split by the halo assignment if asked."""
+        ts, zm = map_step_for_redshift(maplog, z_req)
+        if not cen_sat_split:
+            return _with_err(get_map_zspace_poles(
+                maplog, ts, smu_edges, zm, ells=ells, abundance=abundance,
+                H0=H0, Omega_M=Omega_M, Omega_DE=Omega_DE,
+                max_p=max_p, nthreads=nthreads, jackknife=jackknife))
+        from map_tng_hod import load_tng_halos, match_maps_to_tng_halos, map_rsd_velocities
+        from match_maps_to_tng import _top_n
+        sn = int(tng_col_snap[col])
+        if key not in matches:
+            if col not in halos_col:
+                halos_col[col] = load_tng_halos(basePath, sn, radius=halo_radius)
+            matches[key] = match_maps_to_tng_halos(maplog, halos_col[col], tie_tol=tie_tol)
+        mt = matches[key]
+        if (Path(mt['halos']['basePath']).resolve() != Path(basePath).resolve()
+                or int(mt['halos']['snapno']) != sn):
+            raise ValueError(f"matches[{key}] is against {mt['halos']['basePath']} snapshot "
+                             f"{mt['halos']['snapno']}, not {basePath} snapshot {sn}")
+        m = _top_n(mt['map_mult'], abundance * mt['BoxSize'] ** 3, 'MAPs')
+        vel = map_rsd_velocities(mt, maplog, m, cen_vel, sat_vel)
+        # matched positions are already in TNG's frame: no shift for the jackknife cubes
+        return _with_err(apply_zspace_poles(
+            mt['map_pos'][m], vel, mt['BoxSize'] * u.Mpc, mt['redshift'],
+            smu_edges, ells=ells, H0=H0, Omega_M=Omega_M, Omega_DE=Omega_DE,
+            max_p=max_p, nthreads=nthreads, jackknife=jackknife))
+
     # The gray dashed reference (map_default) depends only on the column redshift,
     # so compute its multipoles once per column and reuse them across all rows.
-    default_s = default_poles = None
+    default_res = None
     if map_default is not None:
-        default_s     = [None] * ncols
-        default_poles = [None] * ncols
-        for col, z_req in enumerate(redshifts):
-            ts, zm = map_step_for_redshift(map_default, z_req)
-            gm = read_gm_dict_for_maplog(map_default, z_req, gm_template) if gm_template else None
-            default_s[col], default_poles[col] = get_map_zspace_poles(
-                map_default, ts, smu_edges, zm, ells=ells, abundance=abundance,
-                H0=H0, Omega_M=Omega_M, Omega_DE=Omega_DE,
-                max_p=max_p, nthreads=nthreads, gm_dict=gm)
+        default_res = [_poles(map_default, ('default', col), col, z_req)
+                       for col, z_req in enumerate(redshifts)]
 
     # TNG multipoles depend only on the column too; precompute once per column
     # (and reuse across rows and across the per-multipole figures).
-    tng_s = tng_poles = None
+    tng_res = None
     if plot_tng:
-        tng_s     = [None] * ncols
-        tng_poles = [None] * ncols
+        tng_res = [None] * ncols
         for col in range(ncols):
             sn           = int(tng_col_snap[col])
             tng_subhalos = load_tng_subhalos(basePath, sn)
@@ -5341,87 +6532,133 @@ def compare_zspace_correlation_functions(maplog_tuples, redshifts, labels=None,
             tng_boxsize  = il.groupcat.loadHeader(basePath, sn)['BoxSize'] / 1e3 * u.Mpc
             tng_thresh   = get_threshold(m_tng, tng_boxsize, guess=1e-3, abundance=abundance)
             msk_tng      = m_tng >= tng_thresh
-            tng_s[col], tng_poles[col] = apply_zspace_poles(
+            tng_res[col] = _with_err(apply_zspace_poles(
                 tng_subhalos['SubhaloPos'][msk_tng, :],
                 tng_subhalos['SubhaloVel'][msk_tng, :],
                 tng_boxsize, tng_col_z[col], smu_edges, ells=ells,
                 H0=H0, Omega_M=Omega_M, Omega_DE=Omega_DE,
-                max_p=max_p, nthreads=nthreads)
+                max_p=max_p, nthreads=nthreads, jackknife=jackknife))
 
-    # one figure per multipole; each is an nrows x ncols grid
-    figs = [None] * nells
-    axes_list = [None] * nells
+    # TNG legend label: the run's name, e.g. TNG300-1 (as in compare_correlation_functions)
+    tng_run = [p for p in Path(basePath).parts if p.startswith('TNG')]
+    tng_label = tng_run[-1] if tng_run else 'TNG'
+
+    # one figure per multipole. With plot_ratio and ratio_panel each row is an s^2 xi_ell
+    # panel with the ratio to the reference below it, as in compare_correlation_functions;
+    # otherwise one panel per row (s^2 xi_ell, or the ratio in place of it).
+    split = bool(plot_ratio) and ratio_panel
+    main_ratio = plot_ratio if not split else False      # what the top panels show
+    figs, axes_list, raxes_list = [None] * nells, [None] * nells, [None] * nells
     for e in range(nells):
-        figs[e], axes_list[e] = plt.subplots(
-            nrows, ncols, sharex=True, sharey=True, squeeze=False,
-            figsize=(panel_size[0] * ncols, panel_size[1] * nrows))
-        figs[e].subplots_adjust(wspace=0, hspace=0)
+        figs[e], axes_list[e], raxes_list[e] = _xi_axes_grid(nrows, ncols, panel_size, split)
+
+    def _draw_curve(ax, rax, s_c, res, e, ref, is_ref, label, color, **style):
+        """Multipole ``e`` of one curve (``res`` = (s, poles, err, jk)) in the top panel and, with
+        ratio_panel, its ratio to ``ref`` (= (xi_ref, err_ref, jk_ref)) below. ``is_ref``: the
+        ratio reference itself, a line at 1 wherever a ratio is shown."""
+        xi_c, err_c, jk_c = res[1][e], res[2][e], res[3][e]
+        if is_ref and main_ratio:
+            ax.axhline(1.0, lw=lw, color=color, label=label, **style)
+        else:
+            y, yerr = _xi_plot_values(s_c, xi_c, err_c, main_ratio, ref, jk=jk_c)
+            ax.plot(s_c, y, lw=lw, color=color, label=label, **style)
+            band = jackknife is not None and (main_band or main_ratio)
+            if band and main_band == 'diff' and not main_ratio:
+                band = not is_ref        # sigma(curve - reference), around the other curves only
+                if band:
+                    yerr = s_c**2 * _xi_diff_err(xi_c, err_c, jk_c, ref)
+            if band:
+                _draw_xi_band(ax, s_c, y, yerr, color, main_ratio, ratio_band)
+        if rax is None:
+            return
+        if is_ref:
+            rax.axhline(1.0, lw=lw, color=color, **style)
+            return
+        y, yerr = _xi_plot_values(s_c, xi_c, err_c, plot_ratio, ref, jk=jk_c)
+        rax.plot(s_c, y, lw=lw, color=color, **style)
+        if jackknife is not None:
+            _draw_xi_band(rax, s_c, y, yerr, color, plot_ratio, ratio_band)
 
     for row, maplogs in enumerate(maplog_tuples):
         cmap   = colormaps[cmaps[row % len(cmaps)]]
         n_map  = len(maplogs)
         fracs  = clo + (chi - clo) * np.linspace(0, 1, max(n_map, 1))
+        # the curves of this row, the same in every column: (label, color, style, result per column)
+        curves = []
+        if map_default is not None:
+            curves.append(('default', default_label, 'gray', dict(ls='--'), default_res))
+        for m, maplog in enumerate(maplogs):
+            res_m = [_poles(maplog, (row, m, col), col, z_req) for col, z_req in enumerate(redshifts)]
+            curves.append(((row, m), str(labels[row][m]) if labels is not None else '',
+                           cmap(fracs[m]), dict(ls='-'), res_m))
+        if plot_tng:
+            curves.append(('tng', tng_label, 'red', dict(ls='--'), tng_res))
+        ref_name = 'tng' if plot_tng else 'default'
+        ref_res = tng_res if plot_tng else default_res
+
         for col, z_req in enumerate(redshifts):
-
-            # gray dashed reference, precomputed once per column
-            if map_default is not None:
-                s_d, poles_d = default_s[col], default_poles[col]
-                for e in range(nells):
-                    y_d = poles_d[e] / tng_poles[col][e] if plot_ratio else s_d**2 * poles_d[e]
-                    axes_list[e][row][col].plot(
-                        s_d, y_d, '--', lw=2,
-                        color='gray', label=default_label)
-
-            for m, maplog in enumerate(maplogs):
-                ts, zm = map_step_for_redshift(maplog, z_req)
-                gm = read_gm_dict_for_maplog(maplog, z_req, gm_template) if gm_template else None
-                s, poles = get_map_zspace_poles(
-                    maplog, ts, smu_edges, zm, ells=ells, abundance=abundance,
-                    H0=H0, Omega_M=Omega_M, Omega_DE=Omega_DE,
-                    max_p=max_p, nthreads=nthreads, gm_dict=gm)
-                label = str(labels[row][m]) if labels is not None else ''
-                color = cmap(fracs[m])
-                for e in range(nells):
-                    y = poles[e] / tng_poles[col][e] if plot_ratio else s**2 * poles[e]
-                    axes_list[e][row][col].plot(
-                        s, y, '-', lw=2, color=color, label=label)
-
-            # optional TNG galaxies, precomputed once per column
-            if plot_tng:
-                s_t, poles_t = tng_s[col], tng_poles[col]
-                for e in range(nells):
-                    if plot_ratio:
-                        axes_list[e][row][col].axhline(1.0, lw=2, color='red', ls='--', label='TNG')
-                    else:
-                        axes_list[e][row][col].plot(
-                            s_t, s_t**2 * poles_t[e], '--', lw=2,
-                            color='red', label='TNG')
-
             for e in range(nells):
                 ax = axes_list[e][row][col]
+                rax = raxes_list[e][row][col] if split else None
+                ref = (ref_res[col][1][e], ref_res[col][2][e], ref_res[col][3][e]) if plot_ratio else None
+                for name, label, color, style, res_c in curves:
+                    is_ref = bool(plot_ratio) and name == ref_name
+                    _draw_curve(ax, rax, res_c[col][0], res_c[col], e, ref, is_ref, label, color, **style)
+                if main_ratio:
+                    for v in (0.9, 1.1):
+                        ax.axhline(v, ls=':', lw=2, color='gray', alpha=0.8)
+                if split:
+                    for v in (0.9, 1.1):          # +/-10% of the plotted ratio
+                        rax.axhline(v, ls=':', lw=2, color='gray', alpha=0.8)
+                    rax.grid()
                 ax.set(xscale=xscale)
                 ax.grid()
-                if col == ncols - 1:
-                    ax.legend(fontsize='small')
+                # one legend per row, inside its left-most panel (the same curves recur in
+                # every column), as compare_correlation_functions' legend_loc='inside'
+                if col == 0 and ax.get_legend_handles_labels()[0]:
+                    ax.legend(loc='best', fontsize='small')
                 if row == 0:
                     ax.set_title('z = {:.2f}'.format(z_req))
 
-    # per-figure titles and shared axis labels on the outer edge only
+    # per-figure limits, ticks and axis labels
+    ref_tex = r'\rm TNG' if plot_tng else r'\rm ref'
     for e, ell in enumerate(ells):
-        fig, axes = figs[e], axes_list[e]
-        #fig.suptitle(r'$\ell = {:d}$'.format(ell))
-        for ax in axes[-1, :]:
+        fig, axes, raxes = figs[e], axes_list[e], raxes_list[e]
+        lim = ylim.get(ell) if isinstance(ylim, dict) else ylim
+        if lim is None and plot_ratio:
+            lim = {(1, True): (0.8, 1.2), (1, False): (0.5, 1.5),
+                   (2, True): (0.9, 1.1), (2, False): (0.7, 1.3)}[(int(plot_ratio), ell == 0)]
+        xi_tex = r'\xi_{%s}^{(\ell=%d)}' % (type_str, ell)
+        ratio_lbl = r'%s/\xi_{%s,%s}^{(\ell=%d)}' % (xi_tex, type_str, ref_tex, ell)
+        ratio_lbl = (r'$\sqrt{%s}$' if plot_ratio == 2 else r'$%s$') % ratio_lbl
+        main_lbl = ratio_lbl if main_ratio else r'$s^2\,%s(s)$' % xi_tex
+        for row in range(nrows):
+            rat = (raxes if split else axes)[row, 0] if plot_ratio else None
+            tgt = rat if rat is not None else axes[row, 0]
+            if lim is not None:
+                tgt.set_ylim(lim)
+            if yticks is not None:
+                tgt.set_yticks(yticks)
+            elif rat is not None:
+                lo, hi = rat.get_ylim()
+                hw = (hi - lo) / 2
+                d = 0.2 if hw > 0.2 else 0.1 if hw > 0.1 else 0.05
+                rat.set_yticks([1 - d, 1.0, 1 + d])
+            axes[row, 0].set_ylabel(main_lbl)
+            if split:
+                raxes[row, 0].set_ylabel(ratio_lbl, fontsize='small')
+        for ax in (raxes if split else axes)[-1, :]:
             ax.set_xlabel(r'$s\;[\mathrm{Mpc}/h]$')
-        for ax in axes[:, 0]:
-            if plot_ratio:
-                ax.set_ylabel(r'$\xi_{%s}^{(\ell=%d)}/\xi_{%s,\rm TNG}^{(\ell=%d)}$' % (type_str, ell, type_str, ell))
-            else:
-                ax.set_ylabel(r'$s^2\,\xi_{%s}^{(\ell=%d)}(s)$' % (type_str, ell))
+        if split:
+            for ax in axes.flat:          # the top panels keep their own x-axis
+                ax.tick_params(labelbottom=True)
         if save:
             fig.savefig('../Images/compare_zspace_correlation_functions_l{:d}_n{:.2e}_'.format(
                 ell, abundance) + str_identifier + _ratio_suffix(plot_ratio) + '.png',
                 bbox_inches='tight', transparent=True)
     plt.show()
+    if split:
+        return figs, axes_list, raxes_list
     return figs, axes_list
 
 
@@ -5679,6 +6916,13 @@ def read_state_map_fraction(rdir, npart=None):
     together with the total particle count ``np`` used to normalise the MAP
     counts. Records are returned sorted by step.
 
+    Two kinds of record are dropped. ``log/step*.crashed.<n>/`` directories (the
+    log of an attempt that was relaunched) are skipped, so each step is read once.
+    And the first step of a restarted invocation writes a state with
+    ``total_MAP_particles = 0`` (and the previous step's redshift): any zero that
+    follows a nonzero count is that bookkeeping record, not a real MAP count, so
+    it is removed. Zeros before the first MAPs form are kept.
+
     Parameters
     ----------
     rdir : str or Path
@@ -5699,6 +6943,8 @@ def read_state_map_fraction(rdir, npart=None):
     redshift = []
     total = []
     for f in glob(str(Path(rdir) / Path("log/step*/step*.state"))):
+        if not re.fullmatch(r'step\d+', Path(f).parent.name):   # skip step*.crashed.<n>/
+            continue
         state = InputFile(f)
         if 'total_MAP_particles' in state:
             step.append(state['FullStepNumber'])
@@ -5709,11 +6955,14 @@ def read_state_map_fraction(rdir, npart=None):
     redshift = np.array(redshift)
     total    = np.array(total, dtype=float)
     order    = np.argsort(step)
+    step, redshift, total = step[order], redshift[order], total[order]
+    # restart bookkeeping: a zero count after MAPs have formed
+    keep     = ~((total == 0) & (np.maximum.accumulate(total) > 0))
 
-    return {'step':                step[order],
-            'redshift':            redshift[order],
-            'total_MAP_particles': total[order],
-            'frac':                total[order] / npart,
+    return {'step':                step[keep],
+            'redshift':            redshift[keep],
+            'total_MAP_particles': total[keep],
+            'frac':                total[keep] / npart,
             'np':                  npart}
 
 
@@ -6324,72 +7573,6 @@ def compare_energies(dir_tuples, labels=None, default_dir=None,
     return fig, axes
 
 
-def plot_vels(vel_dir, save=True):
-    """Mean formation/accretion/merger velocities vs. redshift for one run.
-
-    Reads the aggregated ``history.asdf`` (gather it first with
-    ``python -m abacus.post.history <vel_dir>`` if missing -- new schema,
-    everything lives under the "timing" group, not "data") and plots the
-    used-event mean velocity of each collision type (new/accreted/merger)
-    against redshift, with a secondary temperature axis (``T =
-    0.5*mu*m_p*v^2/k_B``).
-
-    Parameters
-    ----------
-    vel_dir : str or Path
-        Run directory containing ``history.asdf``.
-    save : bool
-        If True, save the figure to ``Images/velocities_<vel_dir name>.png``
-        -- keyed by the directory's own name, so batch runs over many
-        simulations don't collide on the same ``Images/`` path.
-
-    Returns
-    -------
-    (fig, ax)
-    """
-    specs = [
-        (r"new $\langle v_{rms} \rangle$", colormaps['Blues'](0.7), '.', 'v_form_used', 'N_form_used'),
-        (r"accreted $\sqrt{\langle v_{rel}^2\rangle}$", colormaps['Oranges'](0.7), '.', 'v_accr_used', 'N_accr_used'),
-        (r"merger $\sqrt{\langle v_{rel}^2\rangle}$", colormaps['Greens'](0.7), '.', 'v_merg_used', 'N_merg_used'),
-    ]
-
-    asdf_path = Path(vel_dir) / "history.asdf"
-    if not asdf_path.is_file():
-        raise FileNotFoundError(
-            f"{asdf_path} not found; gather it first with "
-            f"`python -m abacus.post.history {vel_dir}`")
-    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
-        map_collision = af['timing']['gfc_report']['map_collision']
-        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
-        mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
-        z_all = np.asarray(af['state']['Redshift'])
-
-    fig, ax = plt.subplots(1, figsize=(9, 5))
-    for title, c, marker, v_name, n_name in specs:
-        n = mc[:, data_names[n_name]]
-        keep = n > 0                                 # drop steps with no collisions of this type
-        vmean = mc[keep, data_names[v_name]] / n[keep]
-        z = z_all[keep]
-        order = np.argsort(z)
-        ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=6, color=c, label=title)
-
-    ax.set(xscale='log', xlabel='redshift [$z$]', ylabel=r'$v\;\;[km/s]$')
-    ax.invert_xaxis()                                # high-z left, low-z right
-    ax.grid()
-    ax.legend(markerscale=2)
-
-    ax1 = ax.secondary_yaxis('right', functions=(
-        lambda v: (0.5 * mu * m_p * (v * u.km / u.s) ** 2 / k_B).to(u.K).value,
-        lambda T: np.sqrt((2 * (T * u.K) * k_B / mu / m_p).to(u.km ** 2 / u.s ** 2).value)))
-    ax1.set_ylabel(r'T [K]', rotation=270, labelpad=13)
-    ax1.set(yscale='log')
-
-    if save:
-        fig.savefig(f'Images/velocities_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
-    plt.show()
-    return fig, ax
-
-
 # (title, history field of summed velocity, history field of event count) per
 # collision category, as in plot_vels; the key names the output file / return dict
 _VELOCITY_SPECS = {
@@ -6584,12 +7767,32 @@ def read_gm_dict(rdir, z=0.20):
 # single run vs z. Reads the aggregated history.asdf (new schema: everything
 # lives under the "timing" group, not "data"; gather it first with
 # `python -m abacus.post.history <rdir>` if missing). Mirrors plot_event_counts.
-def plot_vels(vel_dir):
+def plot_vels(vel_dir, save=False, merger_weight=None, steps_after=1, merger_data=None,
+              show_unweighted=True, str_identifier=''):
+    """Mean formation / accretion / merger velocities vs redshift for one run.
+
+    By default every curve is the history file's used-event mean (each event counted
+    once). ``merger_weight`` replaces the merger curve with a mass-weighted mean
+    reconstructed from the maplogs at the MapLog timeslice redshifts (see
+    ``merger_vrel_vs_z``): ``'sec'`` weights each merger by the secondary's multiplicity,
+    ``'mu'`` by the reduced mass, ``'merged'`` by the merged multiplicity. The plotted
+    value is the bias-corrected ``v_<w>_corr``. With ``show_unweighted`` the history's
+    unweighted merger mean is kept as faint dots for comparison.
+
+    ``steps_after`` is passed to ``merger_vrel_vs_z``; ``merger_data`` is its result
+    (skips parsing the maplogs). Saves to ``../Images/velocities_<run name>.png`` when
+    ``save``. Returns ``(fig, ax, merger_data)``, where ``merger_data`` is None unless
+    ``merger_weight`` is set.
+    """
+    save, str_identifier = resolve_save(save, str_identifier)
     specs = [
         (r"new $\langle v_{rms} \rangle$", colormaps['viridis'](0.3),   '.', 'v_form_used', 'N_form_used'),
         (r"accreted $\sqrt{\langle v_{rel}^2\rangle}$", 'tomato',  '.', 'v_accr_used', 'N_accr_used'),
         (r"merger $\sqrt{\langle v_{rel}^2\rangle}$",   colormaps['viridis'](0.7), '.', 'v_merg_used', 'N_merg_used'),
     ]
+    if merger_weight is not None and merger_weight not in _MERGER_WEIGHTS or merger_weight == 'none':
+        raise ValueError("merger_weight must be None or one of {}".format(
+            sorted(k for k in _MERGER_WEIGHTS if k != 'none')))
 
     asdf_path = Path(vel_dir) / "history.asdf"
     if not asdf_path.is_file():
@@ -6609,7 +7812,19 @@ def plot_vels(vel_dir):
         vmean = mc[keep, data_names[v_name]] / n[keep]
         z = z_all[keep]
         order = np.argsort(z)
+        if v_name == 'v_merg_used' and merger_weight is not None:
+            if show_unweighted:
+                ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=4, color=c, alpha=0.3,
+                        label='merger, unweighted')
+            continue
         ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=6, color=c, label=title)
+
+    if merger_weight is not None:
+        if merger_data is None:
+            merger_data = merger_vrel_vs_z(vel_dir, steps_after=steps_after)
+        wlabel = {'sec': r'$\mathfrak{M}_{sec}$', 'mu': r'$\mu$', 'merged': r'$\mathfrak{M}$'}[merger_weight]
+        ax.plot(merger_data['z'], merger_data[f'v_{merger_weight}_corr'], marker='D', ls='-', ms=5,
+                color=colormaps['viridis'](0.7), label=r'merger $\langle v_{rel}\rangle$, ' + wlabel + '-weighted')
 
     ax.set(xscale='log', xlabel='redshift [$z$]', ylabel=r'$v\;\;[km/s]$')
     ax.invert_xaxis()                                # high-z left, low-z right
@@ -6621,7 +7836,9 @@ def plot_vels(vel_dir):
     ax1.set(yscale='log')
 
     plt.show()
-    fig.savefig('../'+f'Images/velocities_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+    if save:
+        save_figure(fig, f'velocities_{Path(vel_dir).name:s}', str_identifier)
+    return fig, ax, merger_data
 
 # accretion separation to the MAP particle vs z (used only, no used_mix), with a
 # fill_between showing the per-step variance across events. MapCollisionStats only
@@ -6669,7 +7886,8 @@ def plot_separation(vel_dir):
 # Reads the aggregated history.asdf (new schema: everything lives under the
 # "timing" group, not "data"; gather it first with
 # `python -m abacus.post.history <rdir>` if missing).
-def plot_event_counts(vel_dir):
+def plot_event_counts(vel_dir, save=False, str_identifier=''):
+    save, str_identifier = resolve_save(save, str_identifier)
     specs = [
         ("formation", colormaps['viridis'](0.3),   '.', ['N_form_used', ]),
         ("accretion", 'tomato', '.', ['N_accr_used', ]),
@@ -6702,7 +7920,8 @@ def plot_event_counts(vel_dir):
     ax.legend(markerscale=2)
 
     plt.show()
-    fig.savefig(f'../Images/event_counts_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+    if save:
+        save_figure(fig, f'event_counts_{Path(vel_dir).name:s}', str_identifier)
 
 # Cumulative fraction of total MAP mass (particle count) that entered through
 # formation vs accretion, as a function of time (z decreasing = time increasing).
@@ -6713,7 +7932,8 @@ def plot_event_counts(vel_dir):
 # used_mix subset (map_stats_used increments the base counter unconditionally),
 # so no separate mix term is needed, matching plot_event_counts. Mergers just
 # recombine particles already counted here, so they add no new mass.
-def plot_npart(vel_dir):
+def plot_npart(vel_dir, save=False,ylim=None,xlim=None, str_identifier=''):
+    save, str_identifier = resolve_save(save, str_identifier)
     asdf_path = Path(vel_dir) / "history.asdf"
     if not asdf_path.is_file():
         raise FileNotFoundError(
@@ -6739,10 +7959,15 @@ def plot_npart(vel_dir):
     ax.plot(z, n_accr[order] , ls='-', marker='.', ms=6, color='tomato', label='accretion')
     ax.plot(z, (n_form[order]+n_accr[order]), ls='-', marker='.', ms=6, color='gray', label='total')
     ax.set(xscale='log', yscale='log', xlabel='redshift [$z$]', ylabel=r'$N_{MAP}$', title=r'total $N_{MAP}$ per timestep')
+    if ylim:
+        ax.set_ylim(ylim)
+    if xlim:
+        ax.set_xlim(xlim)
     ax.invert_xaxis()                                # high-z left, low-z right
     ax.grid()
     ax.legend(markerscale=2)
-    fig.savefig(f'../Images/npart_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+    if save:
+        save_figure(fig, f'npart_{Path(vel_dir).name:s}', str_identifier)
     
     fig, ax = plt.subplots(1, figsize=(9, 5))
     ax.plot(z, cum_form /total , ls='-', marker='.', ms=6, color=colormaps['viridis'](0.3), label='formation')
@@ -6750,12 +7975,14 @@ def plot_npart(vel_dir):
     ax.plot(z, (cum_form+cum_accr) / total, ls='-', marker='.', ms=6, color='gray', label='total')
     ax.set(xscale='log', xlabel='redshift [$z$]', title='fraction of mass in MAPs over time')
     ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))#xmax=1, decimals=0))
+    if xlim:
+        ax.set_xlim(xlim)
     ax.invert_xaxis()                                # high-z left, low-z right
     ax.grid()
     ax.legend(markerscale=2)
-
     plt.show()
-    fig.savefig(f'../Images/npart_frac_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)
+    if save:
+        save_figure(fig, f'npart_frac_{Path(vel_dir).name:s}', str_identifier)
 
 # Mean multiplicity of formation-related groups vs z for a single run, from the
 # aggregated history.asdf (gather it first with `python -m abacus.post.history <rdir>`).

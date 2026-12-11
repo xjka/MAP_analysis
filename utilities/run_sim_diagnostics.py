@@ -90,7 +90,7 @@ def process_sim(simdir, redshifts, abundance, nthreads):
     del maplog  # done with the (potentially huge) concatenated arrays before the next sim
 
     try:
-        fig, _ = plot_vels(simdir, save=True)
+        fig = plot_vels(simdir, save=True)[0]
         plt.close(fig)
     except FileNotFoundError as e:
         print(f"  [{label}] skipping plot_vels: {e}", flush=True)

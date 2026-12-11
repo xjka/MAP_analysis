@@ -6,6 +6,7 @@ __pycache__/
 
 # Symlinks into /flare scratch (Images -> saves/, llvm-nm -> the oneAPI toolchain).
 Images
+Images2
 llvm-nm
 
 # Symlink to /flare holding PBS job logs and scan summaries: outputs, not source.
@@ -13,3 +14,6 @@ analysis_data
 
 # Editor/manual backups.
 *.bak
+
+# PBS job logs (<name>.o<jobid>).
+*.o[0-9]*

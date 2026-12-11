@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Optimize MAP parameters to match a reference correlation function.
+"""Optimize MAP parameters to match a reference correlation function or HOD.
 
 Usage
 -----
@@ -17,7 +17,11 @@ Goal
 ----
 Tune MAP parameters so the Abacus MAP two-point correlation function matches
 a reference dataset's (TNG, FLAMINGO, or an Abacus fiducial MAP catalog; see
-``target_dataset``). Each "function evaluation" is a *full Abacus run*, so it
+``target_dataset``) -- ``[loss] kind = "xi"``, the default -- or so the MAP
+halo occupation distribution matches TNG's (``kind = "hod"``: MAPs are
+assigned to the TNG halos of ``[target] tng_basepath`` and their HOD is
+compared with TNG's galaxy HOD on the same halos; the tuning run must use the
+TNG ICs/box, e.g. the TNG300-3 white-noise par2; see ``_hod_loss``). Each "function evaluation" is a *full Abacus run*, so it
 is extremely expensive (hours, multiple nodes). The design is built around:
 
 1. **Resumability / caching.** Every evaluated point and its loss are
@@ -99,6 +103,8 @@ from skopt.space import Real  # noqa: E402
 # alone. Every history record computed under an older version is then
 # recomputed.
 LOSS_VERSION = 2   # 2: unweighted r^2 residual (1: Poisson-normalized)
+# Same, for the HOD loss (kind = "hod"; see _hod_loss).
+HOD_LOSS_VERSION = 1   # 1: sum of squared (log or linear) MAP/TNG HOD ratio residuals
 
 HISTORY_NAME = "optimize_maps_history.json"
 SPEC_NAME = "param_spec.json"
@@ -159,13 +165,27 @@ class TuningConfig:
     params: list[ParamSpec]
     prime_dirs: list[str] = field(default_factory=list)
     # [loss]
+    kind: str = "xi"                       # "xi" (correlation function) | "hod"
     target_dataset: str = "abacus_fiducial"
     compare_redshifts: tuple[float, ...] = (4.0, 1.0, 0.2)
-    abundance: float = 5.01e-3
+    abundance: float | tuple[float, ...] = 5.01e-3   # one value or a list (xi loss sums over them)
     r_spacing: str = "linear"
     r_min: float = 2e-2
     r_max: float = 20.0
     n_r_bins: int = 20
+    # [loss], kind = "hod" only (see _hod_loss). The TNG run is [target] tng_basepath.
+    hod_abundances: tuple[float, ...] = (1e-3, 5.01e-3, 1e-2)   # [h/Mpc]^3
+    hod_log_mass_min: float = 10.5         # log10 halo-mass bin edges [Msun/h]
+    hod_log_mass_max: float = 15.0
+    hod_dlog_mass: float = 0.25
+    hod_mass: str = "m200c"                # m200c | m200m | mtophat | m500c | mfof | mdm
+    halo_radius: str = "Group_R_TopHat200"
+    tie_tol: float = 0.05
+    hod_components: tuple[str, ...] = ("cen", "sat")
+    hod_min_count: int = 10                # TNG galaxies of that component per bin
+    hod_min_halos: int = 5
+    hod_residual: str = "log"              # "log": ln(max(ratio, floor)); "linear": ratio - 1
+    hod_ratio_floor: float = 0.1
     # [target]
     tng_basepath: str = f"/flare/Abacus/{os.environ.get('USER', '')}/TNG300/TNG300-2/output"
     flamingo_snapshots: dict[float, int] = field(
@@ -189,6 +209,15 @@ class TuningConfig:
         names = [p.name for p in self.params]
         if len(set(names)) != len(names):
             raise ValueError(f"duplicate [[params]] names: {names}")
+        if self.kind not in ("xi", "hod"):
+            raise ValueError(f"unknown loss.kind {self.kind!r}; expected 'xi' or 'hod'")
+        if self.hod_residual not in ("log", "linear"):
+            raise ValueError(f"unknown loss.hod_residual {self.hod_residual!r}")
+        if not set(self.hod_components) <= {"cen", "sat", "tot"}:
+            raise ValueError(f"loss.hod_components must be from cen/sat/tot: {self.hod_components}")
+        self.hod_edges = np.arange(self.hod_log_mass_min,
+                                   self.hod_log_mass_max + 0.5 * self.hod_dlog_mass,
+                                   self.hod_dlog_mass)
         if self.target_dataset not in ("flamingo", "tng", "abacus_fiducial"):
             raise ValueError(f"unknown loss.target_dataset {self.target_dataset!r}; "
                              f"expected 'flamingo', 'tng', or 'abacus_fiducial'")
@@ -199,6 +228,11 @@ class TuningConfig:
         else:
             raise ValueError(f"unknown loss.r_spacing {self.r_spacing!r}; expected 'log' or 'linear'")
         self.r_cent = self.r_edges[:-1] + np.diff(self.r_edges) / 2.0
+
+    @property
+    def abundances(self) -> tuple[float, ...]:
+        """``abundance`` as a tuple (the xi loss sums over every entry)."""
+        return tuple(float(a) for a in np.atleast_1d(self.abundance))
 
     @property
     def spec_id(self) -> str:
@@ -220,8 +254,11 @@ class TuningConfig:
 
 
 _SECTIONS = {
-    "loss": {"target_dataset", "compare_redshifts", "abundance",
-             "r_spacing", "r_min", "r_max", "n_r_bins"},
+    "loss": {"kind", "target_dataset", "compare_redshifts", "abundance",
+             "r_spacing", "r_min", "r_max", "n_r_bins",
+             "hod_abundances", "hod_log_mass_min", "hod_log_mass_max", "hod_dlog_mass",
+             "hod_mass", "halo_radius", "tie_tol", "hod_components", "hod_min_count",
+             "hod_min_halos", "hod_residual", "hod_ratio_floor"},
     "target": {"tng_basepath", "flamingo_snapshots", "abacus_fiducial_dir"},
     "optimizer": {"n_initial", "seed", "max_attempts", "loss_hang_dump_s"},
 }
@@ -260,6 +297,12 @@ def load_config(path) -> TuningConfig:
         kw.update(tbl)
     if "compare_redshifts" in kw:
         kw["compare_redshifts"] = tuple(float(z) for z in kw["compare_redshifts"])
+    if isinstance(kw.get("abundance"), list):
+        kw["abundance"] = tuple(float(a) for a in kw["abundance"])
+    if "hod_abundances" in kw:
+        kw["hod_abundances"] = tuple(float(n) for n in kw["hod_abundances"])
+    if "hod_components" in kw:
+        kw["hod_components"] = tuple(kw["hod_components"])
     if "flamingo_snapshots" in kw:      # TOML keys are strings
         kw["flamingo_snapshots"] = {float(z): int(s) for z, s in kw["flamingo_snapshots"].items()}
 
@@ -402,6 +445,8 @@ def _sim_name_for(params: dict[str, float], base: str = "MapTune") -> str:
 # --------------------------------------------------------------------------- #
 def _target_source() -> str:
     """The on-disk source of the active target dataset's reference curves."""
+    if CFG.kind == "hod":
+        return CFG.tng_basepath
     return {"tng": CFG.tng_basepath,
             "flamingo": str(FLAMINGO_CACHE_DIR),
             "abacus_fiducial": CFG.abacus_fiducial_dir}[CFG.target_dataset]
@@ -413,19 +458,39 @@ def loss_config() -> dict:
     Stored on each history record and in the target cache; a mismatch with
     the current value means the stored loss/target is stale. The bin edges
     themselves are stored (not r_spacing/r_min/r_max/n_r_bins), so any change
-    to the binning is caught.
+    to the binning is caught. The ``kind = "xi"`` dict is unchanged from before
+    the HOD loss existed, so existing xi histories stay current.
     """
+    if CFG.kind == "hod":
+        return {
+            "kind": "hod",
+            "hod_loss_version": HOD_LOSS_VERSION,
+            "target_source": _target_source(),
+            "compare_redshifts": [float(z) for z in CFG.compare_redshifts],
+            "hod_abundances": [float(n) for n in CFG.hod_abundances],
+            "hod_edges": [float(f"{m:.10g}") for m in CFG.hod_edges],
+            "hod_mass": CFG.hod_mass,
+            "halo_radius": CFG.halo_radius,
+            "tie_tol": float(CFG.tie_tol),
+            "hod_components": list(CFG.hod_components),
+            "hod_min_count": int(CFG.hod_min_count),
+            "hod_min_halos": int(CFG.hod_min_halos),
+            "hod_residual": CFG.hod_residual,
+            "hod_ratio_floor": float(CFG.hod_ratio_floor),
+        }
     return {
         "loss_version": LOSS_VERSION,
         "target_dataset": CFG.target_dataset,
         "target_source": _target_source(),
         "compare_redshifts": [float(z) for z in CFG.compare_redshifts],
-        "abundance": float(CFG.abundance),
+        # a single abundance is stored as before, so existing histories stay current
+        "abundance": (float(CFG.abundances[0]) if len(CFG.abundances) == 1
+                      else [float(a) for a in CFG.abundances]),
         "r_edges": [float(f"{r:.10g}") for r in CFG.r_edges],
     }
 
 
-def _tng_xi_at(z: float, ztol: float = 5e-2):
+def _tng_xi_at(z: float, n: float, ztol: float = 5e-2):
     """TNG galaxy correlation function (abundance-matched) at redshift ``z``.
 
     Mirrors the TNG branch of utilities.compare_correlation_functions:
@@ -442,7 +507,7 @@ def _tng_xi_at(z: float, ztol: float = 5e-2):
     boxsize = il.groupcat.loadHeader(CFG.tng_basepath, sn)["BoxSize"] / 1e3 * u.Mpc
     subs = load_tng_subhalos(CFG.tng_basepath, sn)
     m = subs["SubhaloMassType"][:, star_type]
-    thresh = get_threshold(m, boxsize, guess=1e-3, abundance=CFG.abundance)
+    thresh = get_threshold(m, boxsize, guess=1e-3, abundance=n)
     msk = m >= thresh
     twopt = get_xi(subs["SubhaloPos"][msk], CFG.r_edges, boxsize,
                    max_p=np.inf, nthreads=_nthreads())
@@ -451,7 +516,7 @@ def _tng_xi_at(z: float, ztol: float = 5e-2):
     return np.asarray(xi), np.asarray(poisson)
 
 
-def _flamingo_xi_at(z: float, ztol: float = 5e-2):
+def _flamingo_xi_at(z: float, n: float, ztol: float = 5e-2):
     """FLAMINGO halo correlation function (abundance-matched) at redshift ``z``.
 
     SOAP halos thresholded on stellar mass to the target abundance. A
@@ -467,7 +532,7 @@ def _flamingo_xi_at(z: float, ztol: float = 5e-2):
 
     flam = load_flamingo_halos(step, cache_dir=FLAMINGO_CACHE_DIR)
     boxsize = flam["boxsize"] * u.Mpc
-    thresh = get_threshold(flam["mass"], boxsize, guess=1e-3, abundance=CFG.abundance)
+    thresh = get_threshold(flam["mass"], boxsize, guess=1e-3, abundance=n)
     msk = flam["mass"] >= thresh
     twopt = get_xi(flam["pos"][msk], CFG.r_edges, boxsize,
                    max_p=np.inf, nthreads=_nthreads())
@@ -484,10 +549,16 @@ _fiducial_maplog_cache: dict | None = None
 _XI_KEYS = ["pos", "mult", "control"]
 
 
+# The HOD loss also needs velocities (binding tie-break of the halo assignment).
+_HOD_KEYS = ["pos", "vel", "mult", "control"]
+
+
 def _read_xi_maplog(path, nworkers=None):
+    """Read the maplog columns the active loss needs, at compare_redshifts only."""
     kw = {} if nworkers is None else {"nworkers": nworkers}
-    return read_maplog_dir(str(path), keys=_XI_KEYS,
-                           redshifts=CFG.compare_redshifts, **kw)
+    keys = _HOD_KEYS if CFG.kind == "hod" else _XI_KEYS
+    return read_maplog_dir(str(path), keys=keys,
+                           redshifts=CFG.compare_redshifts, progress=True, **kw)
 
 
 def _fiducial_maplog() -> dict:
@@ -499,7 +570,7 @@ def _fiducial_maplog() -> dict:
     return _fiducial_maplog_cache
 
 
-def _abacus_fiducial_xi_at(z: float, ztol: float = 5e-2):
+def _abacus_fiducial_xi_at(z: float, n: float, ztol: float = 5e-2):
     """Fiducial Abacus MAP correlation function at redshift ``z``.
 
     Compares MAP to MAP (same object definition, same code), isolating the
@@ -514,41 +585,158 @@ def _abacus_fiducial_xi_at(z: float, ztol: float = 5e-2):
             f"no {CFG.abacus_fiducial_dir} MAP timeslice within {ztol} of z={z} "
             f"(nearest available: z={zm}); check its MapLogRedshifts/FinalRedshift "
             f"and adjust loss.compare_redshifts")
-    xi, poisson = get_map_xi(maplog, ts, CFG.r_edges, abundance=CFG.abundance,
+    xi, poisson = get_map_xi(maplog, ts, CFG.r_edges, abundance=n,
                              max_p=np.inf, nthreads=_nthreads())
     return np.asarray(xi), np.asarray(poisson)
 
 
-def _reference_xi_at(z: float, ztol: float = 5e-2):
+def _reference_xi_at(z: float, n: float, ztol: float = 5e-2):
     return {"flamingo": _flamingo_xi_at,
             "tng": _tng_xi_at,
-            "abacus_fiducial": _abacus_fiducial_xi_at}[CFG.target_dataset](z, ztol=ztol)
+            "abacus_fiducial": _abacus_fiducial_xi_at}[CFG.target_dataset](z, n, ztol=ztol)
+
+
+# --------------------------------------------------------------------------- #
+# 3a. HOD loss (kind = "hod")
+# --------------------------------------------------------------------------- #
+_hod_target_cache: tuple[str, dict] | None = None
+
+
+def _map_tng_hod():
+    """Import utilities/map_tng_hod, keeping the real ``abacus.param``.
+
+    map_tng_hod imports match_maps_to_tng, which installs a stub
+    ``abacus.param`` (no ``gen_param``) unless the real one is already loaded;
+    run_abacus then fails on ``from abacus.sim import abacus``. Loading the
+    real module first makes the stub step aside.
+    """
+    import abacus.param.gen_param  # noqa: F401
+    import map_tng_hod
+    return map_tng_hod
+
+
+def _hod_reference(ztol: float = 5e-2) -> dict:
+    """``{z: {"halos", "tng_hod", "snapno", "z_tng"}}`` for each compare redshift.
+
+    TNG halos (FoF catalog of [target] tng_basepath, nearest snapshot to each
+    z) and TNG's galaxy HOD on them (map_tng_hod.compute_tng_hod). Built in
+    this process (group catalogs only: seconds) and kept in memory, since every
+    evaluation matches MAPs to the same halos; not cached to disk.
+    """
+    global _hod_target_cache
+    key = json.dumps(loss_config(), sort_keys=True)
+    if _hod_target_cache is not None and _hod_target_cache[0] == key:
+        return _hod_target_cache[1]
+    mth = _map_tng_hod()
+    load_tng_halos, compute_tng_hod = mth.load_tng_halos, mth.compute_tng_hod
+
+    snapnos, zs = get_available_tng_snapshots(CFG.tng_basepath)
+    target = {}
+    for z in CFG.compare_redshifts:
+        k = int(np.argmin(np.abs(zs - z)))
+        if abs(zs[k] - z) > ztol:
+            raise ValueError(f"no TNG group catalog within {ztol} of z={z} under "
+                             f"{CFG.tng_basepath}; available: {zs}")
+        halos = load_tng_halos(CFG.tng_basepath, int(snapnos[k]), radius=CFG.halo_radius)
+        tng_hod = compute_tng_hod(halos, CFG.hod_abundances, CFG.hod_edges, CFG.hod_mass)
+        target[float(z)] = {"halos": halos, "tng_hod": tng_hod,
+                            "snapno": int(snapnos[k]), "z_tng": float(zs[k])}
+        print(f"[hod] reference {halos['label']} snap {snapnos[k]} (z={zs[k]:.3f}): "
+              f"{halos['R'].size} halos; M* cuts "
+              + ", ".join(f"{n:.2e}: {h['mstar_cut']:.3e}" for n, h in tng_hod.items()))
+    _hod_target_cache = (key, target)
+    return target
+
+
+def _hod_loss(maplog: dict, target: dict, rundir: Path | None = None,
+              ztol: float = 5e-2) -> float:
+    """HOD loss: squared residuals of the MAP / TNG HOD ratios, summed over z.
+
+    At each compare redshift, every MAP of the nearest timeslice is assigned
+    to a TNG halo (map_tng_hod.match_maps_to_tng_halos: smallest dx/R_halo,
+    binding tie-break within tie_tol), and map_tng_hod.map_tng_hod gives the
+    ratio vector: MAP/TNG HOD for each of hod_abundances x hod_components, in
+    the mass bins with >= hod_min_count TNG galaxies and >= hod_min_halos
+    halos (fixed by TNG, so the same entries for every run). Then
+
+        L = sum_{z, entries} res^2,   res = ln(max(ratio, hod_ratio_floor))  ("log")
+                                      res = ratio - 1                        ("linear")
+
+    The log residual treats over- and under-occupation symmetrically; the
+    floor bounds the penalty of a bin with no MAPs. If ``rundir`` is given,
+    the per-z ratio vectors are saved to ``<rundir>/hod_loss.npz``.
+    """
+    mth = _map_tng_hod()
+    match_maps_to_tng_halos, map_tng_hod = mth.match_maps_to_tng_halos, mth.map_tng_hod
+
+    loss, save = 0.0, {}
+    for i, (z, ref) in enumerate(target.items()):
+        t0 = time.perf_counter()
+        match = match_maps_to_tng_halos(maplog, ref["halos"], redshift=z,
+                                        tie_tol=CFG.tie_tol, verbose=False)
+        if abs(match["redshift"] - ref["z_tng"]) > ztol:
+            raise ValueError(f"MAP timeslice z={match['redshift']:.3f} is not within {ztol} "
+                             f"of TNG z={ref['z_tng']:.3f}; add it to MapLogRedshifts")
+        hod = map_tng_hod(match, CFG.hod_abundances, CFG.hod_edges, CFG.hod_mass,
+                          tng_hod=ref["tng_hod"], loss_components=CFG.hod_components,
+                          min_halos=CFG.hod_min_halos, min_count=CFG.hod_min_count,
+                          plot=False)
+        r = hod["ratio_vector"]
+        if CFG.hod_residual == "log":
+            res = np.log(np.maximum(r, CFG.hod_ratio_floor))
+        else:
+            res = r - 1.0
+        lz = float(np.sum(res ** 2))
+        loss += lz
+        print(f"[hod] z={z}: {r.size} ratios, loss {lz:.4g}, median |ratio-1| "
+              f"{np.median(np.abs(r - 1)):.3f} ({time.perf_counter() - t0:.1f} s)")
+        save[f"z_{i}"] = z
+        save[f"ratio_{i}"] = r
+        save[f"labels_{i}"] = np.asarray(hod["ratio_labels"], dtype=object).astype(str)
+        for n in CFG.hod_abundances:
+            for c in ("cen", "sat"):
+                save[f"map_{c}_{i}_{n:.3e}"] = hod["map"][n][c]
+                save[f"tng_{c}_{i}_{n:.3e}"] = hod["tng"][n][c]
+    if rundir is not None:
+        try:
+            np.savez(Path(rundir) / "hod_loss.npz", x=CFG.hod_edges, loss=loss,
+                     loss_config=np.asarray(json.dumps(loss_config(), sort_keys=True)), **save)
+        except OSError as e:
+            print(f"[hod] could not save {rundir}/hod_loss.npz: {e}")
+    return loss
 
 
 def reference_target(cache_path: Path | None = None) -> dict:
     """Compute (once) and cache the reference target curves at compare_redshifts.
 
     Cached per target dataset under output_dir and reused only if the
-    loss_config() it was built under matches the current one.
+    loss_config() it was built under matches the current one. Keyed by
+    ``(z, abundance)``. For ``kind = "hod"`` it is the in-memory
+    ``_hod_reference()`` instead.
     """
+    if CFG.kind == "hod":
+        return _hod_reference()
     if cache_path is None:
         cache_path = CFG.target_cache_path()
     cfg = json.dumps(loss_config(), sort_keys=True)
+    pairs = [(i, float(z), j, n) for i, z in enumerate(CFG.compare_redshifts)
+             for j, n in enumerate(CFG.abundances)]
     if cache_path.exists():
         d = np.load(cache_path)
-        if "loss_config" in d.files and str(d["loss_config"]) == cfg:
-            return {float(z): (d[f"xi_{i}"], d[f"err_{i}"])
-                    for i, z in enumerate(CFG.compare_redshifts)}
+        if ("loss_config" in d.files and str(d["loss_config"]) == cfg
+                and all(f"xi_{i}_{j}" in d.files for i, _, j, _ in pairs)):
+            return {(z, n): (d[f"xi_{i}_{j}"], d[f"err_{i}_{j}"]) for i, z, j, n in pairs}
         print(f"[reference_target] {cache_path} was built under a different "
-              f"loss_config; rebuilding")
+              f"loss_config (or layout); rebuilding")
     target = {}
     save = {"redshifts": np.asarray(CFG.compare_redshifts),
+            "abundances": np.asarray(CFG.abundances),
             "r_edges": np.asarray(CFG.r_edges),   # bins the xi_/err_ arrays live on
             "loss_config": np.asarray(cfg)}
-    for i, z in enumerate(CFG.compare_redshifts):
-        xi, err = _reference_xi_at(z)
-        target[float(z)] = (xi, err)
-        save[f"xi_{i}"], save[f"err_{i}"] = xi, err
+    for i, z, j, n in pairs:
+        xi, err = _reference_xi_at(z, n)
+        target[(z, n)] = (xi, err)
+        save[f"xi_{i}_{j}"], save[f"err_{i}_{j}"] = xi, err
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(cache_path, **save)
     # The fiducial maplog is huge and only needed to build the target: release
@@ -602,18 +790,40 @@ def _check_maps_formed(rundir) -> None:
           f"{usage}; treating as lost output, not a no-MAP point")
 
 
+def _check_timeslices(maplog: dict, ztol: float = 5e-2) -> None:
+    """Raise NoMapsFormed if a compare redshift has no MAP timeslice.
+
+    A timeslice is only written if some MAP exists at that epoch, so a
+    parameter point that forms almost nothing (e.g. Map_bform_ips=0.015 with
+    Map_FormationCut: 4 MAPs, all at z=0.2; job 9140126) has no z=1 slice.
+    map_step_for_redshift would then silently hand back the nearest *other*
+    slice and the loss would compare z=0.2 MAPs to the z=1 target (or, for
+    the HOD loss, abort). Treat it like zero MAPs: a deterministic penalty
+    point, not retried.
+    """
+    zs = np.unique(np.asarray(maplog.get("redshift", []), dtype=float))
+    missing = [z for z in CFG.compare_redshifts
+               if zs.size == 0 or np.min(np.abs(zs - z)) > ztol]
+    if missing:
+        raise NoMapsFormed(f"no MAP timeslice within {ztol} of z={missing} "
+                           f"(slices present: {np.round(zs, 3).tolist()}); "
+                           f"{len(maplog.get('mult', []))} MAPs in total")
+
+
 def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
                  target: dict | None = None) -> float:
-    """Loss = squared distance between Abacus and reference ``r^2 xi`` over (z, r).
+    """Loss = squared distance between Abacus and reference ``r^2 xi`` over (z, r)
+    (``kind = "xi"``), or the HOD-ratio loss (``kind = "hod"``, see _hod_loss).
 
     Pass either a ``rundir`` (the maplog is read from it) or an already-loaded
     ``maplog`` dict. Raises NoMapsFormed if ``rundir`` positively formed no MAPs.
 
-    For each comparison redshift, select the maplog timeslice nearest that z,
+    For each comparison redshift and abundance (``[loss] abundance``: one
+    value or a list), select the maplog timeslice nearest that z,
     abundance-match on MAP multiplicity (get_map_xi), and compare to the
     cached reference target:
 
-        L = sum_{z,r} ( r^2 (xi_map - xi_ref) )^2        [(Mpc/h)^4]
+        L = sum_{z,n,r} ( r^2 (xi_map - xi_ref) )^2      [(Mpc/h)^4]
 
     Deliberately unweighted by any error model: the goal is to recover the
     fiducial xi at a different particle mass, and Poisson-only errors (no
@@ -637,18 +847,23 @@ def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
         print(f"[compute_loss] reading maplog {rundir} ...")
         maplog = _read_xi_maplog(rundir)
         print(f"[compute_loss] maplog read in {time.perf_counter() - t0:.1f} s")
+    _check_timeslices(maplog)
+    if CFG.kind == "hod":
+        return _hod_loss(maplog, target, rundir)
 
     loss = 0.0
     w = CFG.r_cent ** 2
-    for z, (xi_ref, _err_ref) in target.items():
+    for (z, n), (xi_ref, _err_ref) in target.items():
         ts, _zm = map_step_for_redshift(maplog, z)
         t0 = time.perf_counter()
-        xi_map, _err_map = get_map_xi(maplog, ts, CFG.r_edges, abundance=CFG.abundance,
+        xi_map, _err_map = get_map_xi(maplog, ts, CFG.r_edges, abundance=n,
                                       max_p=np.inf, nthreads=_nthreads())
-        print(f"[compute_loss] z={z}: get_map_xi in {time.perf_counter() - t0:.1f} s")
         resid2 = (w * (xi_map - xi_ref)) ** 2
         good = np.isfinite(resid2)
-        loss += float(np.sum(resid2[good]))
+        lz = float(np.sum(resid2[good]))
+        loss += lz
+        print(f"[compute_loss] z={z}, n={n:.2e}: loss {lz:.4g} "
+              f"(get_map_xi {time.perf_counter() - t0:.1f} s)")
     return loss
 
 

@@ -6,10 +6,10 @@
 #PBS -A Abacus
 #PBS -N jupyter_tunnel
 #PBS -k doe
-#PBS -q capacity
+#PBS -q debug
 #PBS -j oe
 #PBS -l select=1
-#PBS -l walltime=03:00:00
+#PBS -l walltime=01:00:00
 #PBS -l filesystems=home_fs:flare_fs
 #PBS -l place=scatter
 #PBS -o analysis_data/jupyter_tunnel.out

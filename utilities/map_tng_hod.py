@@ -1362,3 +1362,615 @@ def compare_halo_mass_correlation_functions(
     data = dict(mass_ranges=ranges, r=r, redshifts=np.array(col_z), matches=matches, xi=xi, counts=counts,
                 axes=fig_axes, ratio_axes=fig_raxes)
     return figs, data
+
+
+# --------------------------------------------------------------------------- #
+# Object rank vs host halo mass: MAP / TNG ratio
+# --------------------------------------------------------------------------- #
+def rank_ratio_vs_halo_mass(samples, ref, xedges, yedges, abundances=(1e-3, 1e-2), mode='probability',
+                            min_count=10, min_col=20, ratio_range=2.0, n_min=None, title='', save=False,
+                            str_identifier=''):
+    """Ratio of each sample's abundance-rank distribution to a reference sample's, per host-halo-mass column.
+
+    ``samples`` is analysis.ipynb's ``shm_samples``: label -> dict with ``lh`` (host log10 M_halo), ``ln`` (log10
+    n(>M), the object's abundance rank), ``cen`` (central flag) and ``keep`` (the rank-floor mask). Every sample
+    must be matched to the SAME halo catalog; ``ref`` names the reference (the TNG galaxies).
+
+    ``mode``:
+      * ``'probability'``: P_s(rank | M_halo) / P_ref(rank | M_halo), each column normalised to 1 within its own
+        sample. Shows where in rank the sample puts its objects in a given halo, at fixed total.
+      * ``'occupation'``: the raw count ratio, which (the halos being the same) is the ratio of mean occupations
+        <N(rank) | M_halo>. This is what the clustering responds to: it also carries any difference in how many
+        objects each halo hosts.
+
+    Figure: rows centrals / satellites. Columns: one heat map per non-reference sample, log2 ratio on a diverging
+    scale clipped at ``ratio_range`` (cells with fewer than ``min_count`` objects in either sample, or columns with
+    fewer than ``min_col``, blank); and a last column with, for each abundance cut n, the ratio of the fraction
+    (probability mode) or count (occupation mode) of objects ranked above the cut, n(>M) <= n, per halo-mass
+    column, with 1-sigma binomial (probability) or Poisson (occupation) errors. Small offsets there are the
+    occupation differences an abundance-cut clustering measurement inherits.
+
+    Returns the figure and a dict: per sample and row the ratio grid (``grid``), and per cut the column ratio and
+    its error (``cut``).
+    """
+    from matplotlib.colors import TwoSlopeNorm
+    if mode not in ('probability', 'occupation'):
+        raise ValueError(f"mode must be 'probability' or 'occupation', not {mode!r}")
+    others = [k for k in samples if k != ref]
+    if not others:
+        raise ValueError('need at least one sample besides the reference')
+    rows = (('centrals', True), ('satellites', False))
+    x = 0.5 * (xedges[1:] + xedges[:-1])
+    lim = np.log2(ratio_range)
+    cut_colors = ('#f47230', '#00b894', '#7b3fbf', '#257de0')
+    line_styles = ('-', '--', ':', '-.')
+
+    def counts(s, sel):
+        H, _, _ = np.histogram2d(s['lh'][sel], s['ln'][sel], (xedges, yedges))
+        return H
+
+    fig, axes = plt.subplots(2, len(others) + 1, figsize=(4.6 * (len(others) + 1) + 0.6, 7.4), sharex=True,
+                             squeeze=False, constrained_layout=True)
+    out = {}
+    s0 = samples[ref]
+    for r, (rname, iscen) in enumerate(rows):
+        sel0 = (s0['cen'] == iscen) & s0['keep']
+        H0 = counts(s0, sel0)
+        tot0 = H0.sum(axis=1, keepdims=True)
+        for c, label in enumerate(others):
+            s = samples[label]
+            sel = (s['cen'] == iscen) & s['keep']
+            H = counts(s, sel)
+            tot = H.sum(axis=1, keepdims=True)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                if mode == 'probability':
+                    ratio = (H / np.maximum(tot, 1)) / (H0 / np.maximum(tot0, 1))
+                else:
+                    ratio = H / H0
+            ok = (H >= min_count) & (H0 >= min_count) & (tot >= min_col) & (tot0 >= min_col)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                lr = np.where(ok, np.log2(ratio), np.nan)
+            ax = axes[r, c]
+            im = ax.pcolormesh(xedges, yedges, lr.T, cmap='RdBu_r', norm=TwoSlopeNorm(0, -lim, lim),
+                               rasterized=True)
+            for k, n in enumerate(abundances):
+                ax.axhline(np.log10(n), color=cut_colors[k % 4], lw=1.2)
+            if n_min is not None:
+                ax.axhline(np.log10(n_min), color='0.4', lw=1, ls='-.')
+            ax.set_title(f'{label} / {ref}, {rname}', fontsize=10)
+            ax.set_ylim(yedges[-1], yedges[0])         # rarest (most massive) objects at the top
+            out.setdefault(label, {})[rname] = dict(grid=np.where(ok, ratio, np.nan))
+
+            # the last column: objects ranked above each cut, per halo-mass column
+            axc = axes[r, -1]
+            i0 = np.digitize(s0['lh'][sel0], xedges) - 1
+            i1 = np.digitize(s['lh'][sel], xedges) - 1
+            nb = xedges.size - 1
+            N0 = np.bincount(i0[(i0 >= 0) & (i0 < nb)], minlength=nb)[:nb].astype(float)
+            N1 = np.bincount(i1[(i1 >= 0) & (i1 < nb)], minlength=nb)[:nb].astype(float)
+            for k, n in enumerate(abundances):
+                a0 = sel0.copy(); a0[sel0] = s0['ln'][sel0] <= np.log10(n)
+                a1 = sel.copy(); a1[sel] = s['ln'][sel] <= np.log10(n)
+                j0 = np.digitize(s0['lh'][a0], xedges) - 1
+                j1 = np.digitize(s['lh'][a1], xedges) - 1
+                k0 = np.bincount(j0[(j0 >= 0) & (j0 < nb)], minlength=nb)[:nb].astype(float)
+                k1 = np.bincount(j1[(j1 >= 0) & (j1 < nb)], minlength=nb)[:nb].astype(float)
+                good = (k0 >= min_count) & (k1 >= min_count) & (N0 >= min_col) & (N1 >= min_col)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    if mode == 'probability':
+                        f0, f1 = k0 / N0, k1 / N1
+                        rr = f1 / f0
+                        err = rr * np.sqrt((1 - f1) / k1 + (1 - f0) / k0)
+                    else:
+                        rr = k1 / k0
+                        err = rr * np.sqrt(1 / k1 + 1 / k0)
+                rr, err = np.where(good, rr, np.nan), np.where(good, err, np.nan)
+                axc.errorbar(x, rr, err, color=cut_colors[k % 4], ls=line_styles[c % 4], marker='o', ms=3,
+                             capsize=2, lw=1.3, label=f'{label}, $n = 10^{{{np.log10(n):.0f}}}$')
+                out[label][rname].setdefault('cut', {})[n] = dict(x=x, ratio=rr, err=err)
+            axc.axhline(1, color='0.3', lw=0.8)
+            axc.set_title(f'above each cut, {rname}', fontsize=10)
+            axc.set_ylabel('fraction ratio' if mode == 'probability' else 'occupation ratio')
+    for r in range(2):
+        axes[r, 0].set_ylabel(r'$\log_{10} n(>M)$ [$(h/{\rm Mpc})^3$]')
+    for ax in axes[1]:
+        ax.set_xlabel(r'$\log_{10} M_{\rm 200c}$ host [$M_\odot/h$]')
+    axes[0, -1].legend(fontsize=7, loc='best')
+    ticks = np.log2([1 / ratio_range, 1 / np.sqrt(ratio_range), 1, np.sqrt(ratio_range), ratio_range])
+    cb = fig.colorbar(im, ax=axes[:, :-1], shrink=0.8, ticks=ticks,
+                      label=('P(rank | halo mass) ratio' if mode == 'probability'
+                             else r'$\langle N({\rm rank}) | M_{\rm halo}\rangle$ ratio'))
+    cb.ax.set_yticklabels([f'{2 ** t:.3g}' for t in ticks])
+    fig.suptitle(f'Abundance rank vs host halo mass: sample / {ref} ({mode})' + title)
+    save, str_identifier = resolve_save(save, str_identifier)
+    if save:
+        save_figure(fig, f'rank_ratio_vs_halo_mass_{mode}', str_identifier)
+    plt.show()
+    return fig, out
+
+
+def _turn_on_model(lm, lmmin, sigma, fmax):
+    """Central occupation <N_cen | M> = fmax/2 [1 + erf((log M - log M_min) / sigma)]."""
+    from scipy.special import erf
+    return 0.5 * fmax * (1 + erf((lm - lmmin) / sigma))
+
+
+def central_turn_on(samples, ref, halo_lm, xedges, abundances=(1e-3, 1e-2), min_halos=20, title='', save=False,
+                    str_identifier=''):
+    """Fit the central occupation's turn-on, <N_cen(>cut) | M_halo>, for each sample and abundance cut.
+
+    ``samples``: analysis.ipynb's ``shm_samples`` (``lh``, ``ln``, ``cen`` per object), all matched to the halos whose
+    log10 masses are ``halo_lm`` (every halo, so that empty halos count: ``lmh`` in the notebook). For each cut n, a
+    halo's central counts if its abundance rank n(>M) <= n; the rank floor is not applied (it would only remove
+    objects below every cut <= the floor anyway).
+
+    Per halo-mass bin, <N_cen> = (centrals above the cut) / (halos), with binomial error sqrt(f (1 - f) / N) (f
+    shrunk to (k + 0.5) / (N + 1) for the error only, so empty and full bins keep a finite weight). Fitted by
+    weighted least squares to fmax/2 [1 + erf((log M - log M_min) / sigma)]: log M_min is where the occupation
+    reaches half of fmax, sigma its width in dex, fmax the high-mass plateau (below 1 where the most massive halos'
+    centrals miss the cut or are not the halo's highest-ranked object). Bins with fewer than ``min_halos`` halos
+    are left out.
+
+    Figure: one column per cut; top the occupations (points, binomial errors) and fits (lines), bottom each
+    sample's occupation divided by the reference fit. Printed: the fit parameters with 1-sigma errors and each
+    sample minus the reference. Returns the figure and {label: {cut: dict(lmmin, sigma, fmax, err, x, f, ferr)}}.
+    """
+    from scipy.optimize import curve_fit
+    x = 0.5 * (xedges[1:] + xedges[:-1])
+    nb = xedges.size - 1
+    ih = np.digitize(halo_lm[np.isfinite(halo_lm)], xedges) - 1
+    Nh = np.bincount(ih[(ih >= 0) & (ih < nb)], minlength=nb)[:nb].astype(float)
+    colors = ['k', '#257de0', '#f47230', '#00b894']
+    fig, axes = plt.subplots(2, len(abundances), figsize=(5.2 * len(abundances), 6.8), sharex=True, squeeze=False,
+                             gridspec_kw=dict(height_ratios=(2, 1)), constrained_layout=True)
+    out = {}
+    xf = np.linspace(xedges[0], xedges[-1], 400)
+    for j, n in enumerate(abundances):
+        for c, (label, s) in enumerate(samples.items()):
+            sel = s['cen'] & (s['ln'] <= np.log10(n))
+            ik = np.digitize(s['lh'][sel], xedges) - 1
+            k = np.bincount(ik[(ik >= 0) & (ik < nb)], minlength=nb)[:nb].astype(float)
+            good = Nh >= min_halos
+            with np.errstate(divide='ignore', invalid='ignore'):
+                f = np.where(good, k / Nh, np.nan)
+                fs = (k + 0.5) / (Nh + 1)
+                ferr = np.where(good, np.sqrt(fs * (1 - fs) / Nh), np.nan)
+            g = good & np.isfinite(f)
+            p0 = (x[g][np.argmin(np.abs(f[g] - 0.5 * np.nanmax(f[g])))], 0.2, min(np.nanmax(f[g]), 1.0))
+            try:
+                p, cov = curve_fit(_turn_on_model, x[g], f[g], p0=p0, sigma=ferr[g], absolute_sigma=True,
+                                   bounds=((xedges[0], 1e-3, 1e-3), (xedges[-1], 3.0, 1.0)), maxfev=20000)
+                err = np.sqrt(np.diag(cov))
+            except RuntimeError as e:
+                print(f'{label}, n = {n:g}: fit failed ({e})')
+                p, err = np.full(3, np.nan), np.full(3, np.nan)
+            out.setdefault(label, {})[n] = dict(lmmin=p[0], sigma=p[1], fmax=p[2], err=err, x=x, f=f, ferr=ferr)
+            col = colors[c % 4]
+            axes[0, j].errorbar(x, f, ferr, color=col, ls='none', marker='o', ms=3, capsize=2)
+            axes[0, j].plot(xf, _turn_on_model(xf, *p), color=col, lw=1.5,
+                            label=f'{label}: $\\log M_{{\\min}}$ = {p[0]:.3f}, $\\sigma$ = {p[1]:.3f}')
+        pr = [out[ref][n][q] for q in ('lmmin', 'sigma', 'fmax')]
+        fref = _turn_on_model(x, *pr)
+        for c, label in enumerate(samples):
+            d = out[label][n]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                ok = fref > 0.02 * pr[2]                # below that the ratio is all noise
+                axes[1, j].errorbar(x[ok], (d['f'] / fref)[ok], (d['ferr'] / fref)[ok], color=colors[c % 4],
+                                    ls='none', marker='o', ms=3, capsize=2)
+            fr = _turn_on_model(xf, *pr)
+            with np.errstate(divide='ignore', invalid='ignore'):
+                line = np.where(fr > 0.02 * pr[2], _turn_on_model(xf, d['lmmin'], d['sigma'], d['fmax']) / fr, np.nan)
+            axes[1, j].plot(xf, line, color=colors[c % 4], lw=1.3)
+        axes[0, j].set_title(f'centrals above $n = 10^{{{np.log10(n):.0f}}}$', fontsize=11)
+        axes[0, j].legend(fontsize=7, loc='upper left')
+        axes[1, j].axhline(1, color='0.3', lw=0.8)
+        axes[1, j].set_ylim(0.5, 1.5)
+        axes[1, j].set_xlabel(r'$\log_{10} M_{\rm 200c}$ host [$M_\odot/h$]')
+    axes[0, 0].set_ylabel(r'$\langle N_{\rm cen} | M_{\rm halo} \rangle$')
+    axes[1, 0].set_ylabel(f'/ {ref} fit')
+    fig.suptitle('Central occupation turn-on: fmax/2 [1 + erf((log M - log M_min) / sigma)]' + title)
+    save, str_identifier = resolve_save(save, str_identifier)
+    if save:
+        save_figure(fig, 'central_turn_on', str_identifier)
+    plt.show()
+
+    print(f"{'sample':30s} {'n':>6s} {'log M_min':>16s} {'sigma':>14s} {'fmax':>14s}   "
+          f"{'dlog M_min':>16s} {'dsigma':>14s}  (minus {ref})")
+    for n in abundances:
+        r = out[ref][n]
+        for label, dd in out.items():
+            d = dd[n]
+            e, er = d['err'], r['err']
+            diff = '' if label == ref else (
+                f"   {d['lmmin'] - r['lmmin']:+.3f} +- {np.hypot(e[0], er[0]):.3f}"
+                f" {d['sigma'] - r['sigma']:+.3f} +- {np.hypot(e[1], er[1]):.3f}")
+            print(f"{label:30s} {n:6.0e} {d['lmmin']:8.3f} +- {e[0]:.3f} {d['sigma']:7.3f} +- {e[1]:.3f} "
+                  f"{d['fmax']:7.3f} +- {e[2]:.3f}{diff}")
+    return fig, out
+
+
+# --------------------------------------------------------------------------- #
+# Shared / unique decomposition of abundance-cut samples
+# --------------------------------------------------------------------------- #
+def _jk_xi(pos1, pos2, edges, BoxSize, jackknife, nthreads):
+    """``get_xi`` with jackknife sub-cubes: ``dict(xi, reals={cube label: leave-one-out xi})``. Positions in [0, L)."""
+    from utilities import get_xi
+    tp = get_xi(np.asarray(pos1, dtype=float), edges, BoxSize * u.Mpc,
+                pos2=[] if pos2 is None else np.asarray(pos2, dtype=float),
+                max_p=np.inf, nthreads=nthreads, jackknife=jackknife)
+    xi = np.asarray(tp.get_corr(return_sep=False, return_cov=False))
+    reals = {int(i): np.asarray(tp.realization(i).get_corr(return_sep=False, return_cov=False))
+             for i in np.asarray(tp.realizations)}
+    return dict(xi=xi, reals=reals)
+
+
+def _jk_combine(fn, *terms):
+    """Value and jackknife error of ``fn(xi_1, xi_2, ...)``, evaluated cube by cube over the cubes all terms share."""
+    val = fn(*[t['xi'] for t in terms])
+    labels = sorted(set.intersection(*[set(t['reals']) for t in terms]))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        r = np.array([fn(*[t['reals'][i] for t in terms]) for i in labels])
+    n = len(labels)
+    err = np.sqrt((n - 1) / n * np.nansum((r - np.nanmean(r, 0)) ** 2, 0)) if n > 1 else np.full_like(val, np.nan)
+    return val, err
+
+
+def shared_unique_decomposition(sub_match, abundances=(1e-3, 1e-2), r_edges=None, jackknife=64, nthreads=32,
+                                map_label='MAP', sigma_sys=0.02, budget_ylim=(-0.3, 0.3), ratio_ylim=(0.6, 1.4), title='',
+                                save=False, str_identifier=''):
+    """Split abundance-cut MAP and TNG samples into the objects both select and those only one selects, and
+    decompose each sample's xi into those parts.
+
+    ``sub_match``: a ``match_maps_to_tng_subhalos`` result -- the one-to-one MAP <-> TNG subhalo counterparts
+    (by position and DM mass, so independent of either selection). For each abundance n, with N = n L^3:
+    S_MAP = the N highest-multiplicity MAPs, S_TNG = the N highest-stellar-mass subhalos (``mstar`` > 0). A MAP in
+    S_MAP whose counterpart is in S_TNG is *shared*; C_MAP / C_TNG are the shared objects as MAPs / as subhalos (the
+    same objects, at each run's own positions); U_MAP = S_MAP - C_MAP and U_TNG = S_TNG - C_TNG are the unique ones.
+    Both samples have N objects, so N_C, N_U and f = N_C / N are the same for both.
+
+    The natural-estimator pair counts add exactly, so for A = MAP, TNG
+
+        xi_A = w_CC xi(C_A) + w_CU xi(C_A x U_A) + w_UU xi(U_A),
+        w_CC = N_C (N_C - 1) / N (N - 1),  w_CU = 2 N_C N_U / N (N - 1),  w_UU = N_U (N_U - 1) / N (N - 1)
+
+    (~ f^2, 2 f (1 - f), (1 - f)^2), and, since the weights are shared, the difference splits term by term:
+    (xi_MAP - xi_TNG) / xi_TNG = sum_X w_X (xi_X,MAP - xi_X,TNG) / xi_TNG.
+
+    The direct test of "different objects, same clustering": xi(U_MAP x C_TNG) / xi(U_TNG x C_TNG), each unique set
+    cross-correlated with the *same* shared set, so only the unique objects differ between numerator and
+    denominator. 1 within the errors: the objects the selections disagree on trace the density field alike at these
+    scales, whatever properties they differ in.
+
+    Errors: ``jackknife`` sub-cubes (all positions are in TNG's [0, L) frame, so cube i is the same region for every
+    set), ratios and budget terms taken cube by cube. ``sigma_sys`` is drawn as a grey band (the tuning loss's
+    tolerance). ``r_edges``: default the tuning loss's (0.08-8 Mpc/h, 19 log bins). ``budget_ylim`` / ``ratio_ylim``:
+    y ranges of the middle / bottom rows (None: matplotlib's).
+
+    Figure, one column per abundance: (top) r^2 w_X xi_X for each term and the total, MAP solid, TNG dashed;
+    (middle) the fractional difference budget; (bottom) the unique-set cross ratio, and xi(C_MAP)/xi(C_TNG) (the
+    shared objects' placement in the two runs). Printed: f and where the unique objects come from (counterpart
+    below the other selection's cut, or no counterpart), and chi^2 of the unique-set cross ratio against 1.
+    Returns ``(fig, out)``, ``out[n]`` with the index sets, counts, weights and every xi with its jackknife cubes.
+    """
+    subs = sub_match['subs']
+    L = float(sub_match['BoxSize'])
+    V = L ** 3
+    edges = np.logspace(np.log10(0.08), np.log10(8.0), 20) if r_edges is None else np.asarray(r_edges, float)
+    r = np.sqrt(edges[1:] * edges[:-1])
+    mpos = sub_match['map_pos'] % L
+    spos = subs['pos'] % L
+    partner = sub_match['map_match']                 # MAP -> subhalo index, -1
+    sub_partner = sub_match['sub_match']             # subhalo -> MAP index, -1
+    gT = np.nonzero(subs['mstar'] > 0)[0]
+    tng = subs['label']
+    terms = ('CC', 'CU', 'UU')
+    tcol = dict(CC='#257de0', CU='#00b894', UU='#f47230')
+    tlab = dict(CC=r'$w_{CC}\,\xi(C)$', CU=r'$w_{CU}\,\xi(C\times U)$', UU=r'$w_{UU}\,\xi(U)$')
+
+    fig, axes = plt.subplots(3, len(abundances), figsize=(5.4 * len(abundances), 10.5), sharex=True, squeeze=False,
+                             gridspec_kw=dict(height_ratios=(2, 1.3, 1.3)), constrained_layout=True)
+    out = {}
+    for j, n in enumerate(abundances):
+        N = int(round(n * V))
+        iM = _top_n(sub_match['map_mult'], N, 'MAPs')
+        iT = gT[_top_n(subs['mstar'][gT], N, f'{tng} subhalos with M* > 0')]
+        inM = np.zeros(sub_match['map_mult'].size, bool)
+        inM[iM] = True
+        inT = np.zeros(subs['mstar'].size, bool)
+        inT[iT] = True
+        p = partner[iM]
+        shared = (p >= 0) & inT[np.maximum(p, 0)]
+        CM, CT = iM[shared], p[shared]
+        UM = iM[~shared]
+        UT = iT[~np.isin(iT, CT)]
+        NC, NU = CM.size, UM.size
+        f = NC / N
+        w = dict(CC=NC * (NC - 1) / (N * (N - 1)), CU=2 * NC * NU / (N * (N - 1)), UU=NU * (NU - 1) / (N * (N - 1)))
+
+        # where the unique objects come from
+        pU = partner[UM]
+        qU = sub_partner[UT]
+        src = dict(
+            shared_cen=int(subs['is_central'][CT].sum()), shared_sat=int((~subs['is_central'][CT]).sum()),
+            UMAP_none=int((pU < 0).sum()),
+            UMAP_below_cen=int(((pU >= 0) & subs['is_central'][np.maximum(pU, 0)]).sum()),
+            UMAP_below_sat=int(((pU >= 0) & ~subs['is_central'][np.maximum(pU, 0)]).sum()),
+            UTNG_none_cen=int(((qU < 0) & subs['is_central'][UT]).sum()),
+            UTNG_none_sat=int(((qU < 0) & ~subs['is_central'][UT]).sum()),
+            UTNG_below_cen=int(((qU >= 0) & subs['is_central'][UT]).sum()),
+            UTNG_below_sat=int(((qU >= 0) & ~subs['is_central'][UT]).sum()))
+
+        P = dict(CM=mpos[CM], UM=mpos[UM], CT=spos[CT], UT=spos[UT])
+        jk = lambda a, b=None: _jk_xi(a, b, edges, L, jackknife, nthreads)
+        xi = dict(MAP=jk(mpos[iM]), TNG=jk(spos[iT]),
+                  CC_MAP=jk(P['CM']), CU_MAP=jk(P['CM'], P['UM']), UU_MAP=jk(P['UM']),
+                  CC_TNG=jk(P['CT']), CU_TNG=jk(P['CT'], P['UT']), UU_TNG=jk(P['UT']),
+                  UMAP_x_CTNG=jk(P['UM'], P['CT']))
+        recon = {A: sum(w[t] * xi[f'{t}_{A}']['xi'] for t in terms) for A in ('MAP', 'TNG')}
+        resid = max(np.nanmax(np.abs(recon[A] - xi[A]['xi']) / np.maximum(np.abs(xi[A]['xi']), 1e-12))
+                    for A in ('MAP', 'TNG'))
+
+        ax0, ax1, ax2 = axes[:, j]
+        for A, ls in (('MAP', '-'), ('TNG', '--')):
+            ax0.plot(r, r ** 2 * xi[A]['xi'], color='k', ls=ls, lw=2, label=f'{map_label if A == "MAP" else tng}: total')
+            for t in terms:
+                ax0.plot(r, r ** 2 * w[t] * xi[f'{t}_{A}']['xi'], color=tcol[t], ls=ls,
+                         label=tlab[t] if A == 'MAP' else None)
+        ax0.set_title(f'$n = {n:.0e}$: N = {N}, f = {f:.3f}', fontsize=11)
+        ax0.legend(fontsize=7, loc='upper right')
+
+        # fractional difference budget (xi_MAP - xi_TNG) / xi_TNG
+        ax1.axhspan(-sigma_sys, sigma_sys, color='0.85', lw=0)
+        v, e = _jk_combine(lambda a, b: a / b - 1, xi['MAP'], xi['TNG'])
+        ax1.plot(r, v, color='k', lw=2, label='total')
+        ax1.fill_between(r, v - e, v + e, color='k', alpha=0.2, lw=0)
+        budget = {}
+        for t in terms:
+            bv, be = _jk_combine(lambda a, b, c, wt=w[t]: wt * (a - b) / c, xi[f'{t}_MAP'], xi[f'{t}_TNG'], xi['TNG'])
+            budget[t] = (bv, be)
+            ax1.plot(r, bv, color=tcol[t], label=t)
+            ax1.fill_between(r, bv - be, bv + be, color=tcol[t], alpha=0.2, lw=0)
+        ax1.axhline(0, color='0.3', lw=0.8)
+        ax1.legend(fontsize=7, ncol=4, loc='lower left')
+        if budget_ylim is not None:
+            ax1.set_ylim(*budget_ylim)
+
+        # the direct test: unique sets against the same shared set
+        ax2.axhspan(1 - sigma_sys, 1 + sigma_sys, color='0.85', lw=0)
+        tv, te = _jk_combine(lambda a, b: a / b, xi['UMAP_x_CTNG'], xi['CU_TNG'])
+        cv, ce = _jk_combine(lambda a, b: a / b, xi['CC_MAP'], xi['CC_TNG'])
+        ax2.errorbar(r, tv, te, color='#f47230', marker='o', ms=3, capsize=2,
+                     label=r'$\xi(U_{\rm MAP}\times C_{\rm TNG})\,/\,\xi(U_{\rm TNG}\times C_{\rm TNG})$')
+        ax2.plot(r, cv, color='#257de0', label=r'$\xi(C_{\rm MAP})\,/\,\xi(C_{\rm TNG})$')
+        ax2.fill_between(r, cv - ce, cv + ce, color='#257de0', alpha=0.2, lw=0)
+        ax2.axhline(1, color='0.3', lw=0.8)
+        ax2.legend(fontsize=7, loc='upper left')
+        if ratio_ylim is not None:
+            ax2.set_ylim(*ratio_ylim)
+        ax2.set_xlabel(r'$r\ [h^{-1}{\rm Mpc}]$')
+        ax2.set_xscale('log')
+        g = np.isfinite(tv) & np.isfinite(te) & (te > 0)
+        chi2 = float(np.sum(((tv[g] - 1) / te[g]) ** 2))
+        chi2_sys = float(np.sum(((tv[g] - 1) ** 2 / (te[g] ** 2 + sigma_sys ** 2))))
+
+        out[n] = dict(N=N, f=f, NC=NC, NU=NU, w=w, sources=src, recon_resid=resid, r=r, edges=edges, xi=xi,
+                      budget=budget, unique_cross_ratio=(tv, te), shared_ratio=(cv, ce), chi2=chi2,
+                      chi2_sys=chi2_sys, dof=int(g.sum()), idx=dict(S_MAP=iM, S_TNG=iT, C_MAP=CM, C_TNG=CT,
+                                                                    U_MAP=UM, U_TNG=UT))
+    axes[0, 0].set_ylabel(r'$r^2\,w_X\,\xi_X\ [h^{-2}{\rm Mpc}^2]$')
+    axes[1, 0].set_ylabel(r'$(\xi_{\rm MAP} - \xi_{\rm TNG})\,/\,\xi_{\rm TNG}$')
+    axes[2, 0].set_ylabel('ratio')
+    fig.suptitle(f'Shared / unique decomposition: {map_label} multiplicity vs {tng} stellar mass\n'
+                 f'z = {sub_match["redshift"]:.3f}; MAP solid, {tng} dashed; grey band $\\pm${sigma_sys:g}' + title)
+    save, str_identifier = resolve_save(save, str_identifier)
+    if save:
+        save_figure(fig, 'shared_unique_decomposition', str_identifier)
+    plt.show()
+
+    for n, d in out.items():
+        s = d['sources']
+        print(f"n = {n:.0e}: N = {d['N']}, shared f = {d['f']:.3f} (N_C = {d['NC']}: {s['shared_cen']} TNG centrals, "
+              f"{s['shared_sat']} satellites), unique N_U = {d['NU']} per sample; "
+              f"weights CC/CU/UU = {d['w']['CC']:.3f}/{d['w']['CU']:.3f}/{d['w']['UU']:.3f}; "
+              f"decomposition residual {d['recon_resid']:.1e}")
+        print(f"   U_MAP: {s['UMAP_none']} no {tng} counterpart, counterpart below the M* cut: "
+              f"{s['UMAP_below_cen']} centrals, {s['UMAP_below_sat']} satellites")
+        print(f"   U_{tng}: no MAP counterpart: {s['UTNG_none_cen']} centrals, {s['UTNG_none_sat']} satellites; "
+              f"counterpart below the multiplicity cut: {s['UTNG_below_cen']} centrals, {s['UTNG_below_sat']} "
+              f"satellites")
+        print(f"   xi(U_MAP x C_TNG) / xi(U_TNG x C_TNG) vs 1: chi2 = {d['chi2']:.1f} (jackknife only), "
+              f"{d['chi2_sys']:.1f} (with sigma_sys = {sigma_sys:g}) for {d['dof']} bins")
+    return fig, out
+
+
+# --------------------------------------------------------------------------- #
+# Secondary (assembly-bias) dependence of the central's mass at fixed halo mass
+# --------------------------------------------------------------------------- #
+def central_log_mass_per_halo(match=None, subs=None, n_halos=None):
+    """Per-halo log10 mass of the central object, NaN where there is none.
+
+    ``match`` (``match_maps_to_tng_halos``): the halo's highest-multiplicity MAP, multiplicity x particle mass.
+    ``subs`` (``load_tng_subhalo_masses``) and ``n_halos``: the halo's GroupFirstSub stellar mass (NaN if 0 or
+    flagged out).
+    """
+    if match is not None:
+        hc = match['halo_central']
+        out = np.full(hc.size, np.nan)
+        ok = hc >= 0
+        out[ok] = np.log10(match['map_mult'][hc[ok]] * match['Mp'])
+        return out
+    out = np.full(int(n_halos), np.nan)
+    c = subs['is_central'] & (subs['mstar'] > 0)
+    out[subs['grnr'][c]] = np.log10(subs['mstar'][c])
+    return out
+
+
+def tng_vmax_over_v200(basePath, snapno):
+    """Per halo, log10(Vmax / V200c) of its GroupFirstSub: the concentration proxy (Prada et al. 2012), with
+    V200c = sqrt(G M200c / R200c) in physical units. NaN without a first subhalo or an R200c.
+
+    Dark-matter-only runs only: in a TNG hydro run ``SubhaloVmax`` includes the central black hole, and for group
+    and cluster centrals it peaks at 1-4 kpc at 5000-15000 km/s (TNG300-3, snap 84), so it says nothing about the
+    halo. Use ``tng_dm_halfmass_concentration`` there."""
+    hdr = il.groupcat.loadHeader(basePath, snapno)
+    grp = il.groupcat.loadHalos(basePath, snapno, fields=['GroupFirstSub', 'Group_M_Crit200', 'Group_R_Crit200'])
+    vmax = il.groupcat.loadSubhalos(basePath, snapno, fields=['SubhaloVmax'])
+    fs = grp['GroupFirstSub']
+    M, R = grp['Group_M_Crit200'] * 1e10, grp['Group_R_Crit200'] * hdr['Time']     # Msun/h, physical kpc/h
+    out = np.full(fs.size, np.nan)
+    ok = (fs >= 0) & (M > 0) & (R > 0)
+    v200 = np.sqrt(G_KPC * M[ok] / R[ok])
+    with np.errstate(divide='ignore'):
+        out[ok] = np.log10(vmax[fs[ok]] / v200)
+    out[~np.isfinite(out)] = np.nan
+    return out
+
+
+def tng_dm_halfmass_concentration(basePath, snapno):
+    """Per halo, log10(R200c / r_half,DM) of its GroupFirstSub (r_half,DM: ``SubhaloHalfmassRadType`` of the dark
+    matter): a concentration proxy that uses only the dark matter, so it is usable in hydro runs. Larger = more
+    concentrated. Checked on TNG300-3 (snap 84): the hydro value tracks the dark-run counterpart's with correlation
+    0.56-0.74 for log M200c = 11.5-13.5 and no offset (< 0.015 dex), falling to 0.3 above 1e14. NaN without a first
+    subhalo, an R200c or a DM half-mass radius."""
+    dm = il.snapshot.partTypeNum('dm')
+    grp = il.groupcat.loadHalos(basePath, snapno, fields=['GroupFirstSub', 'Group_R_Crit200'])
+    rh = il.groupcat.loadSubhalos(basePath, snapno, fields=['SubhaloHalfmassRadType'])[:, dm]
+    fs, R = grp['GroupFirstSub'], grp['Group_R_Crit200']
+    out = np.full(fs.size, np.nan)
+    ok = (fs >= 0) & (R > 0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        out[ok] = np.log10(R[ok] / rh[fs[ok]])
+    out[~np.isfinite(out)] = np.nan
+    return out
+
+
+def tng_dark_secondaries(basePath, snapno, dark_basePath, matching_path=None, method='SubLink'):
+    """Baryon-free secondary properties of each hydro halo, from its central's dark-run counterpart.
+
+    Hydro halo -> its GroupFirstSub -> the dark subhalo (``subhalo_matching_to_dark.hdf5``, ``method``; default
+    ``<dark run>/postprocessing/``) -> kept only if that dark subhalo is itself the first subhalo of its dark
+    group. Then ``log_vmax_v200`` (dark Vmax over the dark group's V200c, as ``tng_vmax_over_v200``),
+    ``log_r200_rhalf`` (as ``tng_dm_halfmass_concentration``, on the dark run) and
+    ``snap_half`` (half-mass formation snapshot of the dark subhalo, ``utilities.tng_half_mass_snap``, NaN where
+    censored). Returns a dict of per-hydro-halo arrays plus ``n_matched``.
+    """
+    from match_maps_to_tng import load_subhalo_matching_to_dark
+    from utilities import tng_half_mass_snap
+    fs = il.groupcat.loadHalos(basePath, snapno, fields=['GroupFirstSub'])
+    n_sub = il.groupcat.loadHeader(basePath, snapno)['Nsubgroups_Total']
+    mp = matching_path or str(Path(dark_basePath).parent / 'postprocessing' / 'subhalo_matching_to_dark.hdf5')
+    dark_of = load_subhalo_matching_to_dark(mp, snapno, n_sub, method=method)
+    dgrp = il.groupcat.loadHalos(dark_basePath, snapno, fields=['GroupFirstSub'])
+    dgrnr = il.groupcat.loadSubhalos(dark_basePath, snapno, fields=['SubhaloGrNr'])
+    dlv = tng_vmax_over_v200(dark_basePath, snapno)
+    dlc = tng_dm_halfmass_concentration(dark_basePath, snapno)
+    form = tng_half_mass_snap(dark_basePath, snapno)
+    d = np.where(fs >= 0, dark_of[np.maximum(fs, 0)], -1)
+    ok = d >= 0
+    ok[ok] = dgrp[dgrnr[d[ok]]] == d[ok]                          # dark counterpart is a dark central
+    lv = np.full(fs.size, np.nan)
+    lc = np.full(fs.size, np.nan)
+    sh = np.full(fs.size, np.nan)
+    lv[ok] = dlv[dgrnr[d[ok]]]
+    lc[ok] = dlc[dgrnr[d[ok]]]
+    s = form['snap_half'][d[ok]].astype(float)
+    s[form['censored'][d[ok]]] = np.nan
+    sh[ok] = s
+    print(f'{np.count_nonzero(ok)} of {fs.size} hydro halos have a central dark counterpart ({method})')
+    return dict(log_vmax_v200=lv, log_r200_rhalf=lc, snap_half=sh, n_matched=int(ok.sum()))
+
+
+def _partial_spearman(y, x, m):
+    """Spearman correlation of y and x with m partialled out: (r_yx - r_ym r_xm) / sqrt((1 - r_ym^2)(1 - r_xm^2))."""
+    from scipy.stats import rankdata
+    R = np.corrcoef(np.vstack([rankdata(y), rankdata(x), rankdata(m)]))
+    ryx, rym, rxm = R[0, 1], R[0, 2], R[1, 2]
+    return (ryx - rym * rxm) / np.sqrt((1 - rym ** 2) * (1 - rxm ** 2))
+
+
+def central_secondary_correlation(halo_lm, centrals, secondaries, xedges, ref, min_halos=100, n_boot=200, seed=0,
+                                  title='', save=False, str_identifier=''):
+    """Do two central-object masses depend on a secondary halo property in the same way at fixed halo mass?
+
+    ``halo_lm``: log10 halo mass per halo. ``centrals``: {label: per-halo log10 mass of the central object, NaN if
+    none} (``central_log_mass_per_halo``). ``secondaries``: {name: (per-halo values, axis label)}, e.g.
+    log Vmax/V200c or a formation snapshot. For each secondary, only halos with a finite value in every array are
+    used, so every sample is measured on the same halos.
+
+    In each halo-mass bin: the partial Spearman correlation rho(log M_central, secondary | log M_halo), i.e. rank
+    correlation with the residual halo-mass trend inside the bin removed. If the two selections tracked the
+    secondary property alike, rho would agree in every bin. Errors: ``n_boot`` bootstrap resamplings of the bin's
+    halos, the same resampling for every sample, so the difference rho - rho_ref has its own (paired) error.
+    Bins with fewer than ``min_halos`` halos are skipped.
+
+    Figure: one column per secondary; top rho per sample, bottom rho - rho_ref. Printed per sample and secondary:
+    the inverse-variance-weighted mean difference and its significance, and chi^2 of the differences against 0.
+    Returns ``(fig, out)``, ``out[name][label]`` = dict(x, rho, err, drho, derr).
+    """
+    rng = np.random.default_rng(seed)
+    x = 0.5 * (xedges[1:] + xedges[:-1])
+    labels = list(centrals)
+    colors = ['k', '#257de0', '#f47230', '#00b894']
+    fig, axes = plt.subplots(2, len(secondaries), figsize=(5.2 * len(secondaries), 6.8), sharex=True, squeeze=False,
+                             gridspec_kw=dict(height_ratios=(2, 1.2)), constrained_layout=True)
+    out = {}
+    for j, (name, (sec, xlabel)) in enumerate(secondaries.items()):
+        good = np.isfinite(halo_lm) & np.isfinite(sec)
+        for lab in labels:
+            good &= np.isfinite(centrals[lab])
+        ib = np.digitize(halo_lm, xedges) - 1
+        res = {lab: dict(x=x, rho=np.full(x.size, np.nan), err=np.full(x.size, np.nan),
+                         drho=np.full(x.size, np.nan), derr=np.full(x.size, np.nan), n=np.zeros(x.size, int))
+               for lab in labels}
+        for k in range(x.size):
+            h = np.nonzero(good & (ib == k))[0]
+            if h.size < min_halos:
+                continue
+            rho = {lab: _partial_spearman(centrals[lab][h], sec[h], halo_lm[h]) for lab in labels}
+            boot = {lab: np.empty(n_boot) for lab in labels}
+            for b in range(n_boot):
+                hb = h[rng.integers(0, h.size, h.size)]
+                for lab in labels:
+                    boot[lab][b] = _partial_spearman(centrals[lab][hb], sec[hb], halo_lm[hb])
+            for lab in labels:
+                res[lab]['rho'][k], res[lab]['err'][k], res[lab]['n'][k] = rho[lab], np.std(boot[lab]), h.size
+                res[lab]['drho'][k] = rho[lab] - rho[ref]
+                res[lab]['derr'][k] = np.std(boot[lab] - boot[ref])
+        out[name] = res
+        for c, lab in enumerate(labels):
+            col = colors[c % 4]
+            d = res[lab]
+            axes[0, j].errorbar(x, d['rho'], d['err'], color=col, marker='o', ms=3, capsize=2, label=lab)
+            if lab != ref:
+                axes[1, j].errorbar(x, d['drho'], d['derr'], color=col, marker='o', ms=3, capsize=2)
+        axes[0, j].axhline(0, color='0.3', lw=0.8)
+        axes[1, j].axhline(0, color='0.3', lw=0.8)
+        axes[0, j].set_title(f'secondary: {xlabel}', fontsize=11)
+        axes[0, j].legend(fontsize=8)
+        axes[1, j].set_xlabel(r'$\log_{10} M_{\rm 200c}$ host [$M_\odot/h$]')
+    axes[0, 0].set_ylabel(r'$\rho_S(\log M_{\rm cen},\ X \mid M_{\rm halo})$')
+    axes[1, 0].set_ylabel(f'$-$ {ref}')
+    fig.suptitle('Central mass vs secondary halo property at fixed halo mass (partial Spearman, paired bootstrap)'
+                 + title)
+    save, str_identifier = resolve_save(save, str_identifier)
+    if save:
+        save_figure(fig, 'central_secondary_correlation', str_identifier)
+    plt.show()
+
+    for name, res in out.items():
+        for lab in labels:
+            if lab == ref:
+                continue
+            d = res[lab]
+            g = np.isfinite(d['drho']) & (d['derr'] > 0)
+            if not g.any():
+                print(f'{name}, {lab}: no bins')
+                continue
+            wgt = 1 / d['derr'][g] ** 2
+            mean = np.sum(wgt * d['drho'][g]) / wgt.sum()
+            err = 1 / np.sqrt(wgt.sum())
+            chi2 = np.sum((d['drho'][g] / d['derr'][g]) ** 2)
+            print(f"{name}: {lab} - {ref}: weighted mean drho = {mean:+.4f} +- {err:.4f} ({mean / err:+.1f} sigma); "
+                  f"chi2 vs 0 = {chi2:.1f} for {g.sum()} bins; rho_ref range {np.nanmin(res[ref]['rho']):+.3f} to "
+                  f"{np.nanmax(res[ref]['rho']):+.3f}")
+    return fig, out

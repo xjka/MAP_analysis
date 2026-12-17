@@ -102,7 +102,7 @@ def get_threshold(mass,BoxSize,guess=1e2,abundance=[5.01e-3,]):
     return threshs
 
 
-_NODE_TYPE_BITS = {'timeslice': 3, 'lightcone': 2}
+_NODE_TYPE_BITS = {'timeslice': 3, 'lightcone': 2, 'merger': 1, 'formation': 0}
 _NODE_TYPE_NAMES = {bits: name for name, bits in _NODE_TYPE_BITS.items()}
 
 _MAP_PARAM_KEYS = (
@@ -299,7 +299,10 @@ def read_maplog_dir(mdir, node_type='timeslice', compute_pids=False,
     ``node_type`` selects which modality's head nodes to keep:
     ``'timeslice'`` (``node_type == 3``, i.e. ``control % 4 == 3``, the
     default) or ``'lightcone'`` (``node_type == 2``, i.e. ``control % 4 ==
-    2``). Only those rows are kept: each file is read and filtered down to
+    2``); ``'merger'`` (1) and ``'formation'`` (0) return every Merger /
+    Formation node instead (events, not heads: each MAP's whole history), with
+    the node's own ``timestep``, so ``Step_to_Z[timestep - 1]`` is its redshift.
+    Only those rows are kept: each file is read and filtered down to
     its selected-modality rows independently (see ``nworkers`` below), and
     the per-key results are concatenated across files at the end via
     ``np.concatenate``, rather than stashing every node type from every
@@ -988,6 +991,73 @@ def tng_peak_quantities(basePath, snapnos, cache=True, verbose=True):
             np.savez(pp / f'peak_quantities_{sn:03d}.npz', **res)
         out[sn] = res
     return out
+
+
+def tng_half_mass_snap(basePath, snapno, cache=True, verbose=True):
+    """Half-mass formation snapshot of every subhalo along its SubLink main branch.
+
+    Walking the main progenitor branch back from ``snapno`` (same row layout as ``tng_peak_quantities``), the
+    formation snapshot is where ``SubhaloMass`` first drops below half its value at ``snapno``, interpolated
+    linearly in log mass between the two bracketing branch rows -- a fractional snapshot number. Smaller = earlier
+    formation. Branches that never drop below half get the snapshot of their first progenitor and
+    ``censored=True`` (an upper bound on the formation time); subhalos not in the trees get NaN. Snapshot numbers
+    are monotonic in time, so they serve directly for rank statistics; convert with the run's snapshot times for
+    anything else.
+
+    Returns dict(snap_half (float32), censored (bool)), indexed by Subfind subhalo index. Cached as
+    ``<run>/postprocessing/half_mass_snap_<snap>.npz``.
+    """
+    sn = int(snapno)
+    pp = Path(basePath).parent / 'postprocessing'
+    fcache = pp / f'half_mass_snap_{sn:03d}.npz'
+    if cache and fcache.is_file():
+        return dict(np.load(fcache))
+    files = _sublink_tree_files(basePath)
+    with ExitStack() as stack:
+        hs = [stack.enter_context(h5.File(f, 'r')) for f in files]
+        nrows = np.array([h['SubhaloID'].shape[0] for h in hs])
+    file_start = np.concatenate([[0], np.cumsum(nrows)])
+    with h5.File(pp / 'offsets' / f'offsets_{sn:03d}.hdf5', 'r') as f:
+        rownum = f['Subhalo/SubLink/RowNum'][:]
+    snap_half = np.full(len(rownum), np.nan, np.float32)
+    censored = np.zeros(len(rownum), bool)
+    for i, f in enumerate(files):
+        lo, hi = file_start[i], file_start[i + 1]
+        in_file = np.flatnonzero((rownum >= lo) & (rownum < hi))
+        if not in_file.size:
+            continue
+        with h5.File(f, 'r') as h:
+            cols = {k: h[k][:] for k in ('SubhaloID', 'MainLeafProgenitorID', 'SnapNum', 'SubfindID',
+                                         'SubhaloMass')}
+        start = rownum[in_file] - lo
+        if not (np.all(cols['SnapNum'][start] == sn) and np.all(cols['SubfindID'][start] == in_file)):
+            raise ValueError(f"{f.name}: RowNum does not point at snap {sn} / its own SubfindID -- trees and "
+                             f"offsets are out of sync")
+        length = cols['MainLeafProgenitorID'][start] - cols['SubhaloID'][start] + 1
+        seg = np.concatenate([[0], np.cumsum(length)[:-1]])
+        rows = np.repeat(start - seg, length) + np.arange(length.sum())
+        m = cols['SubhaloMass'][rows].astype(np.float64)
+        snaps = cols['SnapNum'][rows].astype(np.float64)
+        m0 = np.repeat(m[seg], length)
+        below = m < 0.5 * m0
+        k = np.minimum.reduceat(np.where(below, np.arange(len(m)), len(m)), seg)   # first row below half
+        last = seg + length - 1
+        found = k < len(m)
+        kk = np.where(found, k, last)
+        prev = np.maximum(kk - 1, seg)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            lm_prev, lm_k, lm_h = np.log(m[prev]), np.log(m[kk]), np.log(0.5 * m[seg])
+            t = np.clip((lm_prev - lm_h) / (lm_prev - lm_k), 0, 1)
+        t = np.where(np.isfinite(t), t, 1.0)
+        sh = np.where(found, snaps[prev] + t * (snaps[kk] - snaps[prev]), snaps[last])
+        snap_half[in_file] = sh
+        censored[in_file] = ~found
+        if verbose:
+            print(f"[half-mass] {f.name} done ({i + 1}/{len(files)})", flush=True)
+    res = dict(snap_half=snap_half, censored=censored)
+    if cache:
+        np.savez(fcache, **res)
+    return res
 
 
 def get_xi(pos, edges, BoxSize, pos2=[], mode='s', max_p=1e7,nthreads=26, args={'los':'z'},
@@ -7763,37 +7833,66 @@ def read_gm_dict(rdir, z=0.20):
     with open(rdir, 'rb') as f:
         return pickle.load(f)
 
-# formation, accretion & merger velocities (used only, no used_mix) for a
-# single run vs z. Reads the aggregated history.asdf (new schema: everything
-# lives under the "timing" group, not "data"; gather it first with
-# `python -m abacus.post.history <rdir>` if missing). Mirrors plot_event_counts.
-def plot_vels(vel_dir, save=False, merger_weight=None, steps_after=1, merger_data=None,
-              show_unweighted=True, str_identifier=''):
-    """Mean formation / accretion / merger velocities vs redshift for one run.
+# ---- multi-run support for plot_vels / plot_event_counts / plot_npart ----
+# Each of these takes one run directory (the original behaviour, unchanged) or a
+# list of them. With several runs, every curve keeps its category's colour, in a
+# different shade per run (darkest = first run), and each run gets its own
+# marker; two legends then say which colour is which category and which marker
+# is which run.
+_RUN_MARKERS = ('o', 's', '^', 'D', 'v', 'P', 'X', '*', '<', '>')
 
-    By default every curve is the history file's used-event mean (each event counted
-    once). ``merger_weight`` replaces the merger curve with a mass-weighted mean
-    reconstructed from the maplogs at the MapLog timeslice redshifts (see
-    ``merger_vrel_vs_z``): ``'sec'`` weights each merger by the secondary's multiplicity,
-    ``'mu'`` by the reduced mass, ``'merged'`` by the merged multiplicity. The plotted
-    value is the bias-corrected ``v_<w>_corr``. With ``show_unweighted`` the history's
-    unweighted merger mean is kept as faint dots for comparison.
 
-    ``steps_after`` is passed to ``merger_vrel_vs_z``; ``merger_data`` is its result
-    (skips parsing the maplogs). Saves to ``../Images/velocities_<run name>.png`` when
-    ``save``. Returns ``(fig, ax, merger_data)``, where ``merger_data`` is None unless
-    ``merger_weight`` is set.
-    """
-    save, str_identifier = resolve_save(save, str_identifier)
-    specs = [
-        (r"new $\langle v_{rms} \rangle$", colormaps['viridis'](0.3),   '.', 'v_form_used', 'N_form_used'),
-        (r"accreted $\sqrt{\langle v_{rel}^2\rangle}$", 'tomato',  '.', 'v_accr_used', 'N_accr_used'),
-        (r"merger $\sqrt{\langle v_{rel}^2\rangle}$",   colormaps['viridis'](0.7), '.', 'v_merg_used', 'N_merg_used'),
-    ]
-    if merger_weight is not None and merger_weight not in _MERGER_WEIGHTS or merger_weight == 'none':
-        raise ValueError("merger_weight must be None or one of {}".format(
-            sorted(k for k in _MERGER_WEIGHTS if k != 'none')))
+def _as_run_list(vel_dirs, labels=None):
+    """``(dirs, labels, multi)`` from the positional run-directory arguments: each
+    one a directory or a list of them (so ``f(a, b)`` and ``f([a, b])`` agree)."""
+    dirs, multi = [], len(vel_dirs) > 1
+    for v in vel_dirs:
+        if isinstance(v, (str, Path)):
+            dirs.append(str(v))
+        else:
+            dirs.extend(str(d) for d in v)
+            multi = True
+    if not dirs:
+        raise TypeError("give at least one run directory")
+    if labels is None:
+        labels = [Path(d).name for d in dirs]
+    elif isinstance(labels, str):
+        labels = [labels]
+    if len(labels) != len(dirs):
+        raise ValueError(f"got {len(labels)} labels for {len(dirs)} run directories")
+    return dirs, list(labels), multi
 
+
+def _shade(color, frac):
+    """``color`` darkened (``frac`` < 0, toward black) or lightened (``frac`` > 0,
+    toward white) by ``|frac|``."""
+    from matplotlib.colors import to_rgb
+    c = np.asarray(to_rgb(color))
+    return tuple(c * (1 + frac) if frac < 0 else c + (1 - c) * frac)
+
+
+def _run_styles(n, multi, single_marker='.', span=0.45):
+    """Per-run ``(shade fraction, marker, markersize)``. A single run keeps the
+    original look (base colour, ``single_marker``)."""
+    if not multi:
+        return [(0.0, single_marker, 6)]
+    fracs = np.linspace(-span, span, n) if n > 1 else [0.0]
+    return [(f, _RUN_MARKERS[i % len(_RUN_MARKERS)], 4) for i, f in enumerate(fracs)]
+
+
+def _run_legends(ax, categories, labels, styles, ls='none', **legend_kw):
+    """Two legends: colour = category (``(title, colour)`` pairs), marker = run."""
+    from matplotlib.lines import Line2D
+    cat = [Line2D([], [], color=c, marker='o', ls=ls, ms=6) for _, c in categories]
+    leg = ax.legend(cat, [t for t, _ in categories], loc='upper left', **legend_kw)
+    ax.add_artist(leg)
+    runs = [Line2D([], [], color='0.3', marker=m, ls=ls, ms=6) for _, m, _ in styles]
+    ax.legend(runs, labels, loc='lower right', fontsize='small', **legend_kw)
+
+
+def _read_map_collision(vel_dir):
+    """``(data_names, per-step MapCollisionStats summed over ranks, redshift)``
+    from a run's aggregated history.asdf."""
     asdf_path = Path(vel_dir) / "history.asdf"
     if not asdf_path.is_file():
         raise FileNotFoundError(
@@ -7804,32 +7903,100 @@ def plot_vels(vel_dir, save=False, merger_weight=None, steps_after=1, merger_dat
         data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
         mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
         z_all = np.asarray(af['state']['Redshift'])
+    return data_names, mc, z_all
+
+
+def _multi_save_name(prefix, dirs, multi):
+    name = Path(dirs[0]).name
+    return f'{prefix}_{name}' + (f'_plus{len(dirs) - 1}' if multi and len(dirs) > 1 else '')
+
+
+# formation, accretion & merger velocities (used only, no used_mix) for one or
+# several runs vs z. Reads the aggregated history.asdf (new schema: everything
+# lives under the "timing" group, not "data"; gather it first with
+# `python -m abacus.post.history <rdir>` if missing). Mirrors plot_event_counts.
+def plot_vels(*vel_dir, save=False, merger_weight=None, steps_after=1, merger_data=None,
+              show_unweighted=True, str_identifier='', labels=None):
+    """Mean formation / accretion / merger velocities vs redshift for one or more runs.
+
+    Run directories are given as separate arguments or as a list (or both); everything after them is keyword-only. With several, each
+    category keeps its colour, in a different shade per run (darkest first), and
+    each run gets its own marker; ``labels`` (default: directory names) name the
+    runs in the marker legend.
+
+    By default every curve is the history file's used-event mean (each event counted
+    once). ``merger_weight`` replaces the merger curve with a mass-weighted mean
+    reconstructed from the maplogs at the MapLog timeslice redshifts (see
+    ``merger_vrel_vs_z``): ``'sec'`` weights each merger by the secondary's multiplicity,
+    ``'mu'`` by the reduced mass, ``'merged'`` by the merged multiplicity. The plotted
+    value is the bias-corrected ``v_<w>_corr``. With ``show_unweighted`` the history's
+    unweighted merger mean is kept as faint dots for comparison.
+
+    ``steps_after`` is passed to ``merger_vrel_vs_z``; ``merger_data`` is its result
+    (skips parsing the maplogs), or a list of results, one per run, when several runs
+    are given. Saves to ``../Images/velocities_<run name>[_plus<N>].png`` when
+    ``save``. Returns ``(fig, ax, merger_data)``; ``merger_data`` is None unless
+    ``merger_weight`` is set, and a list (one per run) when several runs are given.
+    """
+    save, str_identifier = resolve_save(save, str_identifier)
+    dirs, labels, multi = _as_run_list(vel_dir, labels)
+    specs = [
+        (r"new $\langle v_{rms} \rangle$", colormaps['viridis'](0.3),   'v_form_used', 'N_form_used'),
+        (r"accreted $\sqrt{\langle v_{rel}^2\rangle}$", 'tomato',  'v_accr_used', 'N_accr_used'),
+        (r"merger $\sqrt{\langle v_{rel}^2\rangle}$",   colormaps['viridis'](0.7), 'v_merg_used', 'N_merg_used'),
+    ]
+    if merger_weight is not None and merger_weight not in _MERGER_WEIGHTS or merger_weight == 'none':
+        raise ValueError("merger_weight must be None or one of {}".format(
+            sorted(k for k in _MERGER_WEIGHTS if k != 'none')))
+    if merger_data is None:
+        merger_data = [None] * len(dirs)
+    elif not multi:
+        merger_data = [merger_data]
+    if len(merger_data) != len(dirs):
+        raise ValueError(f"got {len(merger_data)} merger_data entries for {len(dirs)} runs")
+
+    styles = _run_styles(len(dirs), multi)
+    merg_c = colormaps['viridis'](0.7)
+    wlabel = None
+    if merger_weight is not None:
+        wlabel = {'sec': r'$\mathfrak{M}_{sec}$', 'mu': r'$\mu$', 'merged': r'$\mathfrak{M}$'}[merger_weight]
 
     fig, ax = plt.subplots(1, figsize=(9, 5))
-    for title, c, marker, v_name, n_name in specs:
-        n = mc[:, data_names[n_name]]
-        keep = n > 0                                 # drop steps with no collisions of this type
-        vmean = mc[keep, data_names[v_name]] / n[keep]
-        z = z_all[keep]
-        order = np.argsort(z)
-        if v_name == 'v_merg_used' and merger_weight is not None:
-            if show_unweighted:
-                ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=4, color=c, alpha=0.3,
-                        label='merger, unweighted')
-            continue
-        ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=6, color=c, label=title)
+    for i, (d, (frac, marker, ms)) in enumerate(zip(dirs, styles)):
+        data_names, mc, z_all = _read_map_collision(d)
+        for title, c, v_name, n_name in specs:
+            n = mc[:, data_names[n_name]]
+            keep = n > 0                             # drop steps with no collisions of this type
+            vmean = mc[keep, data_names[v_name]] / n[keep]
+            z = z_all[keep]
+            order = np.argsort(z)
+            if v_name == 'v_merg_used' and merger_weight is not None:
+                if show_unweighted:
+                    ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=ms - 2,
+                            color=_shade(c, frac), alpha=0.3,
+                            label=None if multi else 'merger, unweighted')
+                continue
+            ax.plot(z[order], vmean[order], marker=marker, ls='none', ms=ms,
+                    color=_shade(c, frac), label=None if multi else title)
 
-    if merger_weight is not None:
-        if merger_data is None:
-            merger_data = merger_vrel_vs_z(vel_dir, steps_after=steps_after)
-        wlabel = {'sec': r'$\mathfrak{M}_{sec}$', 'mu': r'$\mu$', 'merged': r'$\mathfrak{M}$'}[merger_weight]
-        ax.plot(merger_data['z'], merger_data[f'v_{merger_weight}_corr'], marker='D', ls='-', ms=5,
-                color=colormaps['viridis'](0.7), label=r'merger $\langle v_{rel}\rangle$, ' + wlabel + '-weighted')
+        if merger_weight is not None:
+            if merger_data[i] is None:
+                merger_data[i] = merger_vrel_vs_z(d, steps_after=steps_after)
+            md = merger_data[i]
+            ax.plot(md['z'], md[f'v_{merger_weight}_corr'], marker='D' if not multi else marker,
+                    ls='-', ms=5, color=_shade(merg_c, frac),
+                    label=None if multi else r'merger $\langle v_{rel}\rangle$, ' + wlabel + '-weighted')
 
     ax.set(xscale='log', xlabel='redshift [$z$]', ylabel=r'$v\;\;[km/s]$')
     ax.invert_xaxis()                                # high-z left, low-z right
     ax.grid()
-    ax.legend(markerscale=2)
+    if multi:
+        cats = [(t, c) for t, c, v, _ in specs if not (v == 'v_merg_used' and merger_weight is not None)]
+        if merger_weight is not None:
+            cats.append((r'merger $\langle v_{rel}\rangle$, ' + wlabel + '-weighted', merg_c))
+        _run_legends(ax, cats, labels, styles)
+    else:
+        ax.legend(markerscale=2)
 
     ax1 = ax.secondary_yaxis('right', functions=(lambda v: (0.5*mu*m_p*(v*u.km/u.s)**2/k_B).to(u.K).value, lambda T: np.sqrt((2*(T*u.K)*k_B/mu/m_p).to(u.km**2/u.s**2).value)))
     ax1.set_ylabel(r'T [K]',rotation=270, labelpad=13)
@@ -7837,8 +8004,10 @@ def plot_vels(vel_dir, save=False, merger_weight=None, steps_after=1, merger_dat
 
     plt.show()
     if save:
-        save_figure(fig, f'velocities_{Path(vel_dir).name:s}', str_identifier)
-    return fig, ax, merger_data
+        save_figure(fig, _multi_save_name('velocities', dirs, multi), str_identifier)
+    if merger_weight is None:
+        return fig, ax, None
+    return fig, ax, (merger_data if multi else merger_data[0])
 
 # accretion separation to the MAP particle vs z (used only, no used_mix), with a
 # fill_between showing the per-step variance across events. MapCollisionStats only
@@ -7882,46 +8051,49 @@ def plot_separation(vel_dir):
     fig.savefig(f'../Images/separations_{Path(vel_dir).name:s}.png', bbox_inches='tight', transparent=True)#
     return z,sep_mean
 
-# formation, accretion & merger event counts (used + used_mix) for a single run vs z.
-# Reads the aggregated history.asdf (new schema: everything lives under the
-# "timing" group, not "data"; gather it first with
+# formation, accretion & merger event counts (used + used_mix) for one or several
+# runs vs z. Reads the aggregated history.asdf (new schema: everything lives under
+# the "timing" group, not "data"; gather it first with
 # `python -m abacus.post.history <rdir>` if missing).
-def plot_event_counts(vel_dir, save=False, str_identifier=''):
-    save, str_identifier = resolve_save(save, str_identifier)
-    specs = [
-        ("formation", colormaps['viridis'](0.3),   '.', ['N_form_used', ]),
-        ("accretion", 'tomato', '.', ['N_accr_used', ]),
-        ("merger",    colormaps['viridis'](0.7),  '.', ['N_merg_used', ]),
-    ]
+def plot_event_counts(*vel_dir, save=False, str_identifier='', labels=None):
+    """Formation / accretion / merger event counts per step vs redshift.
 
-    asdf_path = Path(vel_dir) / "history.asdf"
-    if not asdf_path.is_file():
-        raise FileNotFoundError(
-            f"{asdf_path} not found; gather it first with "
-            f"`python -m abacus.post.history {vel_dir}`")
-    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
-        map_collision = af['timing']['gfc_report']['map_collision']
-        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
-        mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
-        z_all = np.asarray(af['state']['Redshift'])
+    Run directories are given as separate arguments or as a list (or both); everything after them is keyword-only; with several, each
+    category keeps its colour in a different shade per run, with one marker per
+    run (``labels`` name them; default: directory names)."""
+    save, str_identifier = resolve_save(save, str_identifier)
+    dirs, labels, multi = _as_run_list(vel_dir, labels)
+    specs = [
+        ("formation", colormaps['viridis'](0.3), ['N_form_used', ]),
+        ("accretion", 'tomato',                  ['N_accr_used', ]),
+        ("merger",    colormaps['viridis'](0.7), ['N_merg_used', ]),
+    ]
+    styles = _run_styles(len(dirs), multi)
 
     fig, ax = plt.subplots(1, figsize=(9, 5))
-    for title, c, marker, names in specs:
-        n_slots = [data_names[name] for name in names]
-        n = mc[:, n_slots].sum(axis=1)               # used + used_mix count, per step
-        keep = n > 0                                 # drop steps with none of this type
-        z, n_keep = z_all[keep], n[keep]
-        order = np.argsort(z)
-        ax.plot(z[order], n_keep[order], marker=marker, ls='none', ms=6, color=c, label=title)
+    for d, (frac, marker, ms) in zip(dirs, styles):
+        data_names, mc, z_all = _read_map_collision(d)
+        for title, c, names in specs:
+            n_slots = [data_names[name] for name in names]
+            n = mc[:, n_slots].sum(axis=1)           # used + used_mix count, per step
+            keep = n > 0                             # drop steps with none of this type
+            z, n_keep = z_all[keep], n[keep]
+            order = np.argsort(z)
+            ax.plot(z[order], n_keep[order], marker=marker, ls='none', ms=ms,
+                    color=_shade(c, frac), label=None if multi else title)
 
     ax.set(xscale='log', yscale='log', xlabel='redshift [$z$]', ylabel='# events per step')
     ax.invert_xaxis()                                # high-z left, low-z right
     ax.grid()
-    ax.legend(markerscale=2)
+    if multi:
+        _run_legends(ax, [(t, c) for t, c, _ in specs], labels, styles)
+    else:
+        ax.legend(markerscale=2)
 
     plt.show()
     if save:
-        save_figure(fig, f'event_counts_{Path(vel_dir).name:s}', str_identifier)
+        save_figure(fig, _multi_save_name('event_counts', dirs, multi), str_identifier)
+    return fig, ax
 
 # Cumulative fraction of total MAP mass (particle count) that entered through
 # formation vs accretion, as a function of time (z decreasing = time increasing).
@@ -7932,32 +8104,34 @@ def plot_event_counts(vel_dir, save=False, str_identifier=''):
 # used_mix subset (map_stats_used increments the base counter unconditionally),
 # so no separate mix term is needed, matching plot_event_counts. Mergers just
 # recombine particles already counted here, so they add no new mass.
-def plot_npart(vel_dir, save=False,ylim=None,xlim=None, str_identifier=''):
+def plot_npart(*vel_dir, save=False, ylim=None, xlim=None, str_identifier='', labels=None):
+    """Particles entering MAPs per step, and the cumulative fraction of NP/100 in
+    MAPs, via formation / accretion / both, vs redshift.
+
+    Run directories are given as separate arguments or as a list (or both); everything after them is keyword-only; with several, each
+    category keeps its colour in a different shade per run, with one marker per
+    run (``labels`` name them; default: directory names)."""
     save, str_identifier = resolve_save(save, str_identifier)
-    asdf_path = Path(vel_dir) / "history.asdf"
-    if not asdf_path.is_file():
-        raise FileNotFoundError(
-            f"{asdf_path} not found; gather it first with "
-            f"`python -m abacus.post.history {vel_dir}`")
-    with asdf.open(asdf_path, lazy_load=True, memmap=False) as af:
-        map_collision = af['timing']['gfc_report']['map_collision']
-        data_names = map_collision['data_names']  # name -> slot index, robust to schema changes
-        mc = map_collision['data'].sum(axis=1)     # sum over ranks -> (n_steps, n_fields)
-        z_all = np.asarray(af['state']['Redshift'])
+    dirs, labels, multi = _as_run_list(vel_dir, labels)
+    cats = [('formation', colormaps['viridis'](0.3)), ('accretion', 'tomato'), ('total', 'gray')]
+    styles = _run_styles(len(dirs), multi)
 
-    n_form = mc[:, data_names['size_form_used']]
-    n_accr = mc[:, data_names['size_accr_used']] - mc[:, data_names['N_accr_used']]
-
-    order = np.argsort(z_all)[::-1]   # chronological: high z (early) -> low z (late)
-    z = z_all[order]
-    cum_form = np.cumsum(n_form[order])
-    cum_accr = np.cumsum(n_accr[order])
-    total = InputFile(vel_dir+'/abacus.par')['NP']/100 #cum_form[-1] + cum_accr[-1]   # every MAP particle enters via formation or accretion
+    runs = []
+    for d in dirs:
+        data_names, mc, z_all = _read_map_collision(d)
+        n_form = mc[:, data_names['size_form_used']]
+        n_accr = mc[:, data_names['size_accr_used']] - mc[:, data_names['N_accr_used']]
+        order = np.argsort(z_all)[::-1]   # chronological: high z (early) -> low z (late)
+        total = InputFile(str(Path(d) / 'abacus.par'))['NP']/100 #cum_form[-1] + cum_accr[-1]   # every MAP particle enters via formation or accretion
+        nf, na = n_form[order], n_accr[order]
+        runs.append((z_all[order], (nf, na, nf + na),
+                     (np.cumsum(nf) / total, np.cumsum(na) / total, np.cumsum(nf + na) / total)))
 
     fig, ax = plt.subplots(1, figsize=(9, 5))
-    ax.plot(z, n_form[order] , ls='-', marker='.', ms=6, color=colormaps['viridis'](0.3), label='formation')
-    ax.plot(z, n_accr[order] , ls='-', marker='.', ms=6, color='tomato', label='accretion')
-    ax.plot(z, (n_form[order]+n_accr[order]), ls='-', marker='.', ms=6, color='gray', label='total')
+    for (z, per_step, _), (frac, marker, ms) in zip(runs, styles):
+        for (title, c), y in zip(cats, per_step):
+            ax.plot(z, y, ls='-', marker=marker, ms=ms, color=_shade(c, frac),
+                    label=None if multi else title)
     ax.set(xscale='log', yscale='log', xlabel='redshift [$z$]', ylabel=r'$N_{MAP}$', title=r'total $N_{MAP}$ per timestep')
     if ylim:
         ax.set_ylim(ylim)
@@ -7965,24 +8139,31 @@ def plot_npart(vel_dir, save=False,ylim=None,xlim=None, str_identifier=''):
         ax.set_xlim(xlim)
     ax.invert_xaxis()                                # high-z left, low-z right
     ax.grid()
-    ax.legend(markerscale=2)
+    if multi:
+        _run_legends(ax, cats, labels, styles, ls='-')
+    else:
+        ax.legend(markerscale=2)
     if save:
-        save_figure(fig, f'npart_{Path(vel_dir).name:s}', str_identifier)
-    
+        save_figure(fig, _multi_save_name('npart', dirs, multi), str_identifier)
+
     fig, ax = plt.subplots(1, figsize=(9, 5))
-    ax.plot(z, cum_form /total , ls='-', marker='.', ms=6, color=colormaps['viridis'](0.3), label='formation')
-    ax.plot(z, cum_accr /total , ls='-', marker='.', ms=6, color='tomato', label='accretion')
-    ax.plot(z, (cum_form+cum_accr) / total, ls='-', marker='.', ms=6, color='gray', label='total')
+    for (z, _, cum), (frac, marker, ms) in zip(runs, styles):
+        for (title, c), y in zip(cats, cum):
+            ax.plot(z, y, ls='-', marker=marker, ms=ms, color=_shade(c, frac),
+                    label=None if multi else title)
     ax.set(xscale='log', xlabel='redshift [$z$]', title='fraction of mass in MAPs over time')
     ax.yaxis.set_major_formatter(mtick.PercentFormatter(decimals=0))#xmax=1, decimals=0))
     if xlim:
         ax.set_xlim(xlim)
     ax.invert_xaxis()                                # high-z left, low-z right
     ax.grid()
-    ax.legend(markerscale=2)
+    if multi:
+        _run_legends(ax, cats, labels, styles, ls='-')
+    else:
+        ax.legend(markerscale=2)
     plt.show()
     if save:
-        save_figure(fig, f'npart_frac_{Path(vel_dir).name:s}', str_identifier)
+        save_figure(fig, _multi_save_name('npart_frac', dirs, multi), str_identifier)
 
 # Mean multiplicity of formation-related groups vs z for a single run, from the
 # aggregated history.asdf (gather it first with `python -m abacus.post.history <rdir>`).

@@ -6,6 +6,12 @@ Usage
     python optimize_maps.py --config tuning.toml [--max-evals N] [--dry-run]
                             [--prime-file F] [--prime-only]
                             [--import-history OLD.json ...]
+                            [--hostfiles F1 F2 ... [--run-minutes M]]
+
+With ``--hostfiles`` the runs go in parallel, one per node slice, each
+through AbacusAurora's job/onesim.sh (see ``optimize_parallel``); points left
+unfinished at the end of a job are resumed by the next. Without it, one run
+at a time in this process, as before.
 
 Everything that defines a tuning campaign -- the par2 to run, where outputs go,
 the parameters being tuned (``[[params]]``), the loss definition, the
@@ -65,6 +71,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import sys
 import time
 import tomllib
@@ -90,6 +97,8 @@ from utilities import (  # noqa: E402
     get_available_tng_snapshots,
     map_step_for_redshift,
     load_flamingo_halos,
+    _xi_result,
+    _paired_jk_reals,
     FLAMINGO_CACHE_DIR,
 )
 import illustris_python as il  # noqa: E402
@@ -102,7 +111,10 @@ from skopt.space import Real  # noqa: E402
 # error model, ...) -- anything loss_config() can't see from the settings
 # alone. Every history record computed under an older version is then
 # recomputed.
-LOSS_VERSION = 2   # 2: unweighted r^2 residual (1: Poisson-normalized)
+LOSS_VERSION = 3   # 3: chi^2 with the run's own jackknife errors (2: unweighted r^2 residual; 1: Poisson-normalized)
+# Version of the [loss] error = "ratio_jackknife" loss (chi^2 of xi_map/xi_ref - 1 with the paired-jackknife
+# error of the ratio). Separate number so configs on the default error model keep their histories current.
+RATIO_LOSS_VERSION = 4
 # Same, for the HOD loss (kind = "hod"; see _hod_loss).
 HOD_LOSS_VERSION = 1   # 1: sum of squared (log or linear) MAP/TNG HOD ratio residuals
 
@@ -173,6 +185,16 @@ class TuningConfig:
     r_min: float = 2e-2
     r_max: float = 20.0
     n_r_bins: int = 20
+    jackknife: int = 64                    # jackknife sub-cubes for the xi loss errors (a cube: 27, 64, 125, ...)
+    # xi loss error model: "map_jackknife" (LOSS_VERSION: residual / the run's jackknife error) or
+    # "ratio_jackknife" (RATIO_LOSS_VERSION: (xi_map/xi_ref - 1) / its jackknife error, taken cube by cube
+    # over the cubes both share -- only meaningful when run and reference share phases and box)
+    error: str = "map_jackknife"
+    # ratio_jackknife only: a fractional model/tolerance error added in quadrature to sigma_R in every bin,
+    # sigma_eff = sqrt(sigma_R^2 + sigma_sys^2). Caps any bin's weight at 1/sigma_sys^2 (e.g. 0.02: a 2%
+    # mismatch in xi counts as 1 sigma), for targets the MAP model may not match exactly (hydro galaxies).
+    # 0 = the pure chi^2.
+    sigma_sys: float = 0.0
     # [loss], kind = "hod" only (see _hod_loss). The TNG run is [target] tng_basepath.
     hod_abundances: tuple[float, ...] = (1e-3, 5.01e-3, 1e-2)   # [h/Mpc]^3
     hod_log_mass_min: float = 10.5         # log10 halo-mass bin edges [Msun/h]
@@ -227,6 +249,14 @@ class TuningConfig:
             self.r_edges = np.linspace(self.r_min, self.r_max, self.n_r_bins)
         else:
             raise ValueError(f"unknown loss.r_spacing {self.r_spacing!r}; expected 'log' or 'linear'")
+        if round(self.jackknife ** (1 / 3)) ** 3 != self.jackknife:
+            raise ValueError(f"loss.jackknife = {self.jackknife} is not a cube (27, 64, 125, ...)")
+        if self.error not in ("map_jackknife", "ratio_jackknife"):
+            raise ValueError(f"unknown loss.error {self.error!r}; expected 'map_jackknife' or 'ratio_jackknife'")
+        if self.error == "ratio_jackknife" and self.target_dataset == "flamingo":
+            raise ValueError("loss.error = 'ratio_jackknife' needs a target on the run's phases (tng or abacus_fiducial)")
+        if self.sigma_sys < 0 or (self.sigma_sys > 0 and self.error != "ratio_jackknife"):
+            raise ValueError(f"loss.sigma_sys = {self.sigma_sys}: must be >= 0, and > 0 only with error = 'ratio_jackknife'")
         self.r_cent = self.r_edges[:-1] + np.diff(self.r_edges) / 2.0
 
     @property
@@ -255,7 +285,7 @@ class TuningConfig:
 
 _SECTIONS = {
     "loss": {"kind", "target_dataset", "compare_redshifts", "abundance",
-             "r_spacing", "r_min", "r_max", "n_r_bins",
+             "r_spacing", "r_min", "r_max", "n_r_bins", "jackknife", "error", "sigma_sys",
              "hod_abundances", "hod_log_mass_min", "hod_log_mass_max", "hod_dlog_mass",
              "hod_mass", "halo_radius", "tie_tol", "hod_components", "hod_min_count",
              "hod_min_halos", "hod_residual", "hod_ratio_floor"},
@@ -459,7 +489,7 @@ def loss_config() -> dict:
     the current value means the stored loss/target is stale. The bin edges
     themselves are stored (not r_spacing/r_min/r_max/n_r_bins), so any change
     to the binning is caught. The ``kind = "xi"`` dict is unchanged from before
-    the HOD loss existed, so existing xi histories stay current.
+    the HOD loss existed (plus ``jackknife`` since LOSS_VERSION 3).
     """
     if CFG.kind == "hod":
         return {
@@ -478,7 +508,7 @@ def loss_config() -> dict:
             "hod_residual": CFG.hod_residual,
             "hod_ratio_floor": float(CFG.hod_ratio_floor),
         }
-    return {
+    cfg = {
         "loss_version": LOSS_VERSION,
         "target_dataset": CFG.target_dataset,
         "target_source": _target_source(),
@@ -487,7 +517,13 @@ def loss_config() -> dict:
         "abundance": (float(CFG.abundances[0]) if len(CFG.abundances) == 1
                       else [float(a) for a in CFG.abundances]),
         "r_edges": [float(f"{r:.10g}") for r in CFG.r_edges],
+        "jackknife": int(CFG.jackknife),
     }
+    if CFG.error != "map_jackknife":   # the default error model keeps the v3 dict (and its histories)
+        cfg.update(loss_version=RATIO_LOSS_VERSION, error=CFG.error)
+    if CFG.sigma_sys > 0:              # absent at 0, so sigma_sys-free histories stay current
+        cfg["sigma_sys"] = float(CFG.sigma_sys)
+    return cfg
 
 
 def _tng_xi_at(z: float, n: float, ztol: float = 5e-2):
@@ -509,6 +545,10 @@ def _tng_xi_at(z: float, n: float, ztol: float = 5e-2):
     m = subs["SubhaloMassType"][:, star_type]
     thresh = get_threshold(m, boxsize, guess=1e-3, abundance=n)
     msk = m >= thresh
+    if CFG.error == "ratio_jackknife":   # TNG frame [0, L): the cube labels get_map_xi uses
+        twopt = get_xi(subs["SubhaloPos"][msk], CFG.r_edges, boxsize, max_p=np.inf,
+                       nthreads=_nthreads(), jackknife=CFG.jackknife)
+        return _xi_result(twopt, boxsize.value)
     twopt = get_xi(subs["SubhaloPos"][msk], CFG.r_edges, boxsize,
                    max_p=np.inf, nthreads=_nthreads())
     xi = twopt.get_corr(return_sep=False)
@@ -585,6 +625,9 @@ def _abacus_fiducial_xi_at(z: float, n: float, ztol: float = 5e-2):
             f"no {CFG.abacus_fiducial_dir} MAP timeslice within {ztol} of z={z} "
             f"(nearest available: z={zm}); check its MapLogRedshifts/FinalRedshift "
             f"and adjust loss.compare_redshifts")
+    if CFG.error == "ratio_jackknife":
+        return get_map_xi(maplog, ts, CFG.r_edges, abundance=n, max_p=np.inf,
+                          nthreads=_nthreads(), jackknife=CFG.jackknife)
     xi, poisson = get_map_xi(maplog, ts, CFG.r_edges, abundance=n,
                              max_p=np.inf, nthreads=_nthreads())
     return np.asarray(xi), np.asarray(poisson)
@@ -723,8 +766,14 @@ def reference_target(cache_path: Path | None = None) -> dict:
              for j, n in enumerate(CFG.abundances)]
     if cache_path.exists():
         d = np.load(cache_path)
+        jk_keys = ("jkreals", "jklabels", "jkbox") if CFG.error == "ratio_jackknife" else ()
         if ("loss_config" in d.files and str(d["loss_config"]) == cfg
-                and all(f"xi_{i}_{j}" in d.files for i, _, j, _ in pairs)):
+                and all(f"{k}_{i}_{j}" in d.files for i, _, j, _ in pairs for k in ("xi", "err", *jk_keys))):
+            if jk_keys:
+                return {(z, n): (d[f"xi_{i}_{j}"], d[f"err_{i}_{j}"],
+                                 dict(reals=d[f"jkreals_{i}_{j}"], labels=d[f"jklabels_{i}_{j}"],
+                                      box=float(d[f"jkbox_{i}_{j}"])))
+                        for i, z, j, n in pairs}
             return {(z, n): (d[f"xi_{i}_{j}"], d[f"err_{i}_{j}"]) for i, z, j, n in pairs}
         print(f"[reference_target] {cache_path} was built under a different "
               f"loss_config (or layout); rebuilding")
@@ -734,9 +783,15 @@ def reference_target(cache_path: Path | None = None) -> dict:
             "r_edges": np.asarray(CFG.r_edges),   # bins the xi_/err_ arrays live on
             "loss_config": np.asarray(cfg)}
     for i, z, j, n in pairs:
-        xi, err = _reference_xi_at(z, n)
+        res = _reference_xi_at(z, n)
+        xi, err = np.asarray(res[0]), np.asarray(res[1])
         target[(z, n)] = (xi, err)
         save[f"xi_{i}_{j}"], save[f"err_{i}_{j}"] = xi, err
+        if CFG.error == "ratio_jackknife":   # leave-one-out curves, to pair with the run's cube by cube
+            jk = res[2]
+            target[(z, n)] = (xi, err, jk)
+            save[f"jkreals_{i}_{j}"], save[f"jklabels_{i}_{j}"] = jk["reals"], jk["labels"]
+            save[f"jkbox_{i}_{j}"] = np.asarray(jk["box"])
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(cache_path, **save)
     # The fiducial maplog is huge and only needed to build the target: release
@@ -812,8 +867,9 @@ def _check_timeslices(maplog: dict, ztol: float = 5e-2) -> None:
 
 def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
                  target: dict | None = None) -> float:
-    """Loss = squared distance between Abacus and reference ``r^2 xi`` over (z, r)
-    (``kind = "xi"``), or the HOD-ratio loss (``kind = "hod"``, see _hod_loss).
+    """Loss = chi^2 between Abacus and reference xi over (z, r) with the run's
+    jackknife errors (``kind = "xi"``), or the HOD-ratio loss (``kind = "hod"``,
+    see _hod_loss).
 
     Pass either a ``rundir`` (the maplog is read from it) or an already-loaded
     ``maplog`` dict. Raises NoMapsFormed if ``rundir`` positively formed no MAPs.
@@ -823,14 +879,31 @@ def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
     abundance-match on MAP multiplicity (get_map_xi), and compare to the
     cached reference target:
 
-        L = sum_{z,n,r} ( r^2 (xi_map - xi_ref) )^2      [(Mpc/h)^4]
+        L = sum_{z,n,r} ( r^2 (xi_map - xi_ref) / (r^2 sigma_jk) )^2
+          = sum_{z,n,r} ( (xi_map - xi_ref) / sigma_jk )^2
 
-    Deliberately unweighted by any error model: the goal is to recover the
-    fiducial xi at a different particle mass, and Poisson-only errors (no
-    sample variance) mis-weighted the bins -- with them the r^2 cancelled and
-    large-r bins with tiny pair-count errors dominated. The r^2 factor flattens
-    the roughly power-law xi so bins aren't weighted by xi's absolute scale.
-    With log-spaced r bins each bin covers an equal d(ln r).
+    i.e. the v2 residual r^2 (xi_map - xi_ref) inversely weighted by the MAP
+    jackknife error (``[loss] jackknife`` sub-cubes, get_map_xi). The reference
+    (TNG) error is ignored. v2 was unweighted, which gave the large-r bins --
+    the ones a small box's realization dominates -- the most weight. Unlike
+    v1's Poisson errors the jackknife includes sample variance within the box
+    (not modes on the box scale). sigma_jk comes from each run itself; it is
+    roughly constant over the parameter space. Bins with a non-finite or zero
+    error are skipped.
+
+    With ``[loss] error = "ratio_jackknife"`` (RATIO_LOSS_VERSION) the residual is
+    instead the ratio:
+
+        L = sum_{z,n,r} ( (xi_map / xi_ref - 1) / sigma_R )^2
+
+    with sigma_R the jackknife error of the ratio taken cube by cube, R_k =
+    xi_map,k / xi_ref,k over the sub-cubes both share. When run and reference
+    share phases and box, cosmic variance is common to both and cancels in R_k,
+    so sigma_R is far smaller than either curve's own error, most of all on
+    large scales. Needs reference jackknife realizations (stored in the target
+    cache under this config). ``[loss] sigma_sys`` adds a fractional tolerance
+    in quadrature, sigma_R -> sqrt(sigma_R^2 + sigma_sys^2), capping each bin's
+    weight at 1/sigma_sys^2 (for targets the MAP model may not match exactly).
 
     CAVEAT: merger criteria are hard thresholds, so the loss is expected to
     be locally piecewise-flat with steps -- why the optimizer is a GP
@@ -841,6 +914,9 @@ def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
     """
     if target is None:
         target = reference_target()
+    if CFG.kind == "xi" and CFG.error == "ratio_jackknife" and any(len(v) < 3 for v in target.values()):
+        raise ValueError("loss.error = 'ratio_jackknife' needs a target with jackknife realizations "
+                         "(reference_target() under this config)")
     if maplog is None:
         _check_maps_formed(rundir)
         t0 = time.perf_counter()
@@ -852,14 +928,26 @@ def compute_loss(rundir: Path | None = None, maplog: dict | None = None,
         return _hod_loss(maplog, target, rundir)
 
     loss = 0.0
-    w = CFG.r_cent ** 2
-    for (z, n), (xi_ref, _err_ref) in target.items():
+    for (z, n), ref in target.items():
+        xi_ref = np.asarray(ref[0])
         ts, _zm = map_step_for_redshift(maplog, z)
         t0 = time.perf_counter()
-        xi_map, _err_map = get_map_xi(maplog, ts, CFG.r_edges, abundance=n,
-                                      max_p=np.inf, nthreads=_nthreads())
-        resid2 = (w * (xi_map - xi_ref)) ** 2
-        good = np.isfinite(resid2)
+        xi_map, err_jk, jk_map = get_map_xi(maplog, ts, CFG.r_edges, abundance=n, max_p=np.inf,
+                                            nthreads=_nthreads(), jackknife=CFG.jackknife)
+        xi_map, err_jk = np.asarray(xi_map), np.asarray(err_jk)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if CFG.error == "ratio_jackknife":
+                reals, reals_ref = _paired_jk_reals(jk_map, ref[2], "the ratio loss")
+                if reals is None:
+                    raise ValueError(f"z={z}, n={n:g}: run and reference jackknife realizations can't be "
+                                     f"paired (box {jk_map['box']:g} vs {ref[2]['box']:g} Mpc/h, or too few shared cubes)")
+                rk = reals / reals_ref
+                m = len(rk)
+                err_jk = np.sqrt((m - 1) / m * ((rk - rk.mean(0)) ** 2).sum(0) + CFG.sigma_sys ** 2)
+                resid2 = ((xi_map / xi_ref - 1) / err_jk) ** 2
+            else:
+                resid2 = ((xi_map - xi_ref) / err_jk) ** 2
+        good = np.isfinite(resid2) & (err_jk > 0)
         lz = float(np.sum(resid2[good]))
         loss += lz
         print(f"[compute_loss] z={z}, n={n:.2e}: loss {lz:.4g} "
@@ -1241,8 +1329,14 @@ def evaluate(params: dict[str, float], history: History, dry_run: bool = False) 
 # --------------------------------------------------------------------------- #
 # 5. The optimizer (ask/tell, rebuilt from history every invocation)
 # --------------------------------------------------------------------------- #
-def ask_next(history: History, call_index: int = 0):
+def ask_next(history: History, call_index: int = 0, pending=()):
     """Pick the next parameter point to evaluate (Bayesian-opt ask step).
+
+    ``pending`` are param dicts of points already launched but not yet scored
+    (parallel mode). They are told to the optimizer at the best loss so far
+    ("constant liar", min): the surrogate then treats them as known, so the
+    next suggestion moves away from them instead of repeating them. During
+    the initial design they advance the Sobol index the same way.
 
     Rebuilds a GP surrogate from the entire current history (including primed
     and imported points) and returns its suggestion. For the first
@@ -1254,6 +1348,10 @@ def ask_next(history: History, call_index: int = 0):
     not safe once the initial design is exhausted.
     """
     X, Y = history.as_XY()
+    if pending:
+        lie = min(Y) if Y else 0.0
+        X = X + [params_to_vector(p) for p in pending]
+        Y = Y + [lie] * len(pending)
     bounds = [spec.search_bounds for spec in CFG.params]
     # Every history point is in bounds (the history is per-spec and imports
     # are bounds-checked); clip only to absorb float round-off at the edges,
@@ -1291,15 +1389,9 @@ def ask_next(history: History, call_index: int = 0):
 # --------------------------------------------------------------------------- #
 # 6. Driver
 # --------------------------------------------------------------------------- #
-def optimize(max_evals: int = 1, dry_run: bool = False, prime_dirs=None,
-             import_paths=()):
-    """Run up to ``max_evals`` new Abacus evaluations, then stop.
-
-    Designed to be called once per PBS job: it appends however many runs fit
-    in the walltime and persists everything, so the next job resumes
-    seamlessly. ``prime_dirs`` (default: the config's prime_dirs) and
-    ``import_paths`` are folded in first; both are idempotent across jobs.
-    """
+def _prepare_history(dry_run: bool, prime_dirs, import_paths) -> History:
+    """Open the spec's history and fold in imports, stale-loss refreshes and
+    primed run dirs (all idempotent across jobs)."""
     history = open_history()
     for src in import_paths:
         import_history(src, history)
@@ -1313,7 +1405,19 @@ def optimize(max_evals: int = 1, dry_run: bool = False, prime_dirs=None,
     dirs = CFG.prime_dirs if prime_dirs is None else prime_dirs
     if dirs and not dry_run:
         prime_from_dirs(dirs, history, target)
+    return history
 
+
+def optimize(max_evals: int = 1, dry_run: bool = False, prime_dirs=None,
+             import_paths=()):
+    """Run up to ``max_evals`` new Abacus evaluations, then stop.
+
+    Designed to be called once per PBS job: it appends however many runs fit
+    in the walltime and persists everything, so the next job resumes
+    seamlessly. ``prime_dirs`` (default: the config's prime_dirs) and
+    ``import_paths`` are folded in first; both are idempotent across jobs.
+    """
+    history = _prepare_history(dry_run, prime_dirs, import_paths)
     for i in range(max_evals):
         x = ask_next(history, call_index=i)
         params = vector_to_params(x)
@@ -1324,6 +1428,236 @@ def optimize(max_evals: int = 1, dry_run: bool = False, prime_dirs=None,
         else:
             print(f"[optimize] {len(history.current())} evals; "
                   f"best loss={best['loss']:.6g} at {best['params']}")
+    return history.best()
+
+
+# --------------------------------------------------------------------------- #
+# 7. Parallel driver: several sims at once, one per node slice (onesim.sh)
+# --------------------------------------------------------------------------- #
+PENDING_NAME = "pending.json"
+COMPLETION_MARKER = "Simulation completed successfully"   # abacus.state_dirs
+
+
+class Pending:
+    """Points launched but not yet scored, persisted in spec_dir/pending.json.
+
+    A point stays here from its launch until it is scored or given up on, so
+    a job that ends with sims unfinished (halted after a checkpoint, or
+    killed at walltime) leaves them for the next job, which resumes them
+    first: onesim.sh runs ``abacus.run`` without ``--clean``, so a sim with a
+    checkpoint continues from it, and one without starts over. Only the
+    driver process writes this file.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.records: list[dict] = (json.loads(self.path.read_text())
+                                    if self.path.exists() else [])
+
+    def save(self):
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.records, indent=2))
+        os.replace(tmp, self.path)
+
+    def keys(self) -> set:
+        return {History._key(r["params"]) for r in self.records}
+
+    def add(self, params: dict[str, float], sim_name: str):
+        self.records.append({"params": params, "sim_name": sim_name,
+                             "launched": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                             "job": os.environ.get("PBS_JOBID", "")})
+        self.save()
+
+    def drop(self, sim_name: str):
+        self.records = [r for r in self.records if r["sim_name"] != sim_name]
+        self.save()
+
+
+@dataclass
+class _Slot:
+    hostfile: Path
+    proc: subprocess.Popen | None = None
+    rec: dict | None = None
+    t0: float = 0.0
+    resumed: bool = False
+
+
+def _halt_time() -> float | None:
+    """$ABACUS_JOB_HALT_TIME (epoch seconds), set by the PBS script, or None."""
+    v = os.environ.get("ABACUS_JOB_HALT_TIME", "")
+    return float(v) if v.isdigit() else None
+
+
+def _finished(rundir: Path) -> bool:
+    try:
+        with open(rundir / "status.log", errors="replace") as f:
+            return any(COMPLETION_MARKER in line for line in f)
+    except OSError:
+        return False
+
+
+def _score(rundir: Path) -> tuple[float | None, str | None]:
+    """(loss, None) for a finished run, or (None, "no_maps") if it formed no
+    MAPs. Other errors propagate."""
+    faulthandler.dump_traceback_later(CFG.loss_hang_dump_s, repeat=True)
+    try:
+        return compute_loss(rundir), None
+    except NoMapsFormed as e:
+        print(f"[parallel] {rundir.name}: {e}; recording as a penalty point")
+        return None, "no_maps"
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+
+
+def _launch(slot: _Slot, rec: dict, onesim: Path, logdir: Path) -> None:
+    """Start ``onesim.sh <par2> <hostfile> KEY=VAL...`` for ``rec`` on ``slot``.
+
+    SIMNAME is set in the child's environment only (the par2's SimName is
+    "$SIMNAME$"), so concurrent sims never see each other's name. The tuned
+    params come first and [abacus_overrides] after, as in run_abacus.
+    """
+    over = dict(rec["params"])
+    over.update(CFG.abacus_overrides)
+    args = [str(onesim), str(CFG.par2), str(slot.hostfile)]
+    args += [f"{k}={v!r}" for k, v in over.items()]
+    log = logdir / (Path(rec["sim_name"]).name + ".log")
+    with open(log, "a") as fh:
+        fh.write(f"\n### {time.strftime('%Y-%m-%d %H:%M:%S')} job "
+                 f"{os.environ.get('PBS_JOBID', '')} on {slot.hostfile}\n")
+        fh.flush()
+        slot.proc = subprocess.Popen(args, env=dict(os.environ, SIMNAME=rec["sim_name"]),
+                                     stdin=subprocess.DEVNULL, stdout=fh,
+                                     stderr=subprocess.STDOUT)
+    slot.rec, slot.t0 = rec, time.time()
+    print(f"[parallel] launched {rec['sim_name']} on {slot.hostfile.name} "
+          f"(pid {slot.proc.pid}, log {log})")
+
+
+def optimize_parallel(hostfiles, max_evals: int, onesim: Path, run_minutes: float,
+                      prime_dirs=None, import_paths=(), poll_s: float = 30.0,
+                      stagger_s: float = 10.0):
+    """Keep one sim running on every node slice in ``hostfiles``.
+
+    Unfinished points from earlier jobs (pending.json) are resumed first;
+    then each free slice gets a new point from ask_next, which treats every
+    pending point as already known (constant liar). A slice is refilled as
+    soon as its sim finishes and is scored, so slices never wait on each
+    other.
+
+    No sim is started unless it is expected to finish before
+    $ABACUS_JOB_HALT_TIME: the expected run time is ``run_minutes``, raised
+    to 1.1x the longest fresh run seen in this job. A sim that still runs
+    into the halt time ends after its next checkpoint (ExitAfterCheckpoint)
+    or is killed at walltime; either way it stays pending for the next job.
+
+    onesim.sh relaunches a crashed sim itself (from its last checkpoint), so
+    there is no retry here: a sim onesim gives up on has its run dir moved
+    aside (``_failed_<jobid>``) and is dropped, unscored.
+    """
+    history = _prepare_history(False, prime_dirs, import_paths)
+    pending = Pending(CFG.spec_dir / PENDING_NAME)
+    for r in list(pending.records):
+        if history.lookup(r["params"]) is not None:
+            print(f"[parallel] {r['sim_name']} is already scored; dropping it from pending")
+            pending.drop(r["sim_name"])
+    resume = list(pending.records)
+    logdir = CFG.spec_dir / "logs"
+    logdir.mkdir(parents=True, exist_ok=True)
+    slots = [_Slot(Path(h).resolve()) for h in hostfiles]
+    halt = _halt_time()
+    est_s = run_minutes * 60.0
+    n_new = n_ask = 0
+    stalled = False                          # the optimizer ran out of new points
+    jobid = (os.environ.get("PBS_JOBID", "") or "nojob").split(".")[0]
+    print(f"[parallel] {len(slots)} slice(s); {len(resume)} pending point(s) to resume; "
+          f"up to {max_evals} new; halt time "
+          f"{time.strftime('%H:%M:%S', time.localtime(halt)) if halt else 'none'}")
+
+    def time_ok() -> bool:
+        return halt is None or halt - time.time() >= est_s
+
+    def propose() -> dict | None:
+        nonlocal n_ask
+        busy = pending.keys()
+        for _ in range(20):
+            x = ask_next(history, call_index=n_ask,
+                         pending=[r["params"] for r in pending.records])
+            n_ask += 1
+            params = vector_to_params(x)
+            if history.lookup(params) is None and History._key(params) not in busy:
+                return {"params": params, "sim_name": _sim_name_for(params)}
+        print("[parallel] optimizer kept proposing evaluated/pending points; not launching")
+        return None
+
+    def reap(slot: _Slot) -> None:
+        nonlocal est_s
+        rc, rec, dt = slot.proc.returncode, slot.rec, time.time() - slot.t0
+        name = rec["sim_name"]
+        rundir = _rundir_for(name)
+        slot.proc = slot.rec = None
+        if rc == 0 and _finished(rundir):
+            if not slot.resumed:
+                est_s = max(est_s, 1.1 * dt)
+            try:
+                loss, status = _score(rundir)
+            except Exception as e:                   # noqa: BLE001 - give up on this point
+                print(f"[parallel] {name}: loss failed ({type(e).__name__}: {e}); "
+                      f"leaving it pending for the next job")
+                return
+            history.add(rec["params"], loss, name, status=status)
+            pending.drop(name)
+            shown = f"loss={loss:.6g}" if status is None else status
+            print(f"[parallel] {name} -> {shown} ({dt / 60:.1f} min)")
+            best = history.best()
+            if best is not None:
+                print(f"[parallel] {len(history.current())} evals; best loss="
+                      f"{best['loss']:.6g} at {best['params']}")
+        elif rc in (0, 3):
+            print(f"[parallel] {name}: stopped unfinished at the halt time (rc={rc}); "
+                  f"stays pending for the next job")
+        else:
+            print(f"[parallel] {name}: onesim.sh gave up (rc={rc}) after {dt / 60:.1f} min; "
+                  f"dropping it")
+            if rundir.exists():
+                dest = rundir.parent / f"{rundir.name}_failed_{jobid}"
+                shutil.rmtree(dest, ignore_errors=True)
+                shutil.move(str(rundir), str(dest))
+                print(f"[parallel] {name}: run dir preserved at {dest}")
+            pending.drop(name)
+
+    while True:
+        for slot in slots:
+            if slot.proc is not None and slot.proc.poll() is not None:
+                reap(slot)
+        for slot in slots:
+            if slot.proc is not None or not time_ok():
+                continue
+            if resume:
+                rec, slot.resumed = resume.pop(0), True
+            elif n_new < max_evals and not stalled:
+                rec = propose()
+                if rec is None:
+                    stalled = True
+                    break
+                pending.add(rec["params"], rec["sim_name"])
+                n_new += 1
+                slot.resumed = False
+            else:
+                break
+            _launch(slot, rec, onesim, logdir)
+            time.sleep(stagger_s)            # stagger PALS launches, as multisim.pbs does
+        if all(s.proc is None for s in slots):
+            if not time_ok():
+                print("[parallel] not enough time left for another sim; done")
+            elif not resume and (n_new >= max_evals or stalled):
+                print(f"[parallel] no more points to run ({n_new} new this job); done")
+            else:
+                continue                     # a slot was just freed; refill now
+            break
+        time.sleep(poll_s)
+    if pending.records:
+        print(f"[parallel] {len(pending.records)} point(s) left pending for the next job: "
+              f"{[r['sim_name'] for r in pending.records]}")
     return history.best()
 
 
@@ -1344,6 +1678,15 @@ def main():
     p.add_argument("--import-history", action="append", default=[], metavar="JSON",
                    help="copy matching, in-bounds points from another history file "
                         "(e.g. an older spec's or a pre-spec history); repeatable")
+    p.add_argument("--hostfiles", nargs="+", default=None, metavar="FILE",
+                   help="parallel mode: one hostfile per node slice; one sim runs on "
+                        "each slice at a time, launched through onesim.sh")
+    p.add_argument("--onesim", default=str(Path.home() / "AbacusAurora/job/onesim.sh"),
+                   help="onesim.sh to launch each sim with (parallel mode)")
+    p.add_argument("--run-minutes", type=float, default=60.0,
+                   help="expected minutes per sim (parallel mode); no sim is started "
+                        "with less time than this left before $ABACUS_JOB_HALT_TIME. "
+                        "Raised to 1.1x the longest run seen in the job")
     args = p.parse_args()
 
     cfg = configure(load_config(args.config))
@@ -1354,6 +1697,12 @@ def main():
     if args.prime_file:
         prime_dirs += Path(args.prime_file).read_text().splitlines()
 
+    if args.hostfiles and not (args.dry_run or args.prime_only):
+        best = optimize_parallel(args.hostfiles, max_evals=args.max_evals,
+                                 onesim=Path(args.onesim).resolve(), run_minutes=args.run_minutes,
+                                 prime_dirs=prime_dirs, import_paths=args.import_history)
+        print("Best so far:", best)
+        return
     best = optimize(max_evals=0 if args.prime_only else args.max_evals,
                     dry_run=args.dry_run, prime_dirs=prime_dirs,
                     import_paths=args.import_history)

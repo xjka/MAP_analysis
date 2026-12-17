@@ -1,0 +1,45 @@
+#!/bin/bash -l
+
+# Prepare an Abacus sim with full ("all" sampler) time slices for HBT-HERONS: convert the
+# particles to swiftsim-layout HDF5 (utilities/abacus_to_hbt.py), then add periodic FOF labels
+# in place (utilities/abacus_fof.py, b = 0.2, >= 20 particles). Then run pbs/run_hbt.pbs.
+#
+#   qsub -v SIMDIR=/flare/Abacus/ajohnson/<sim> pbs/run_hbt_prep.pbs
+#   qsub -W depend=afterok:<sim job> -v SIMDIR=... pbs/run_hbt_prep.pbs
+#
+# Variables (qsub -v): SIMDIR (sim output dir, has subsamples/z*/particles_all_*), OUT (default
+#   /flare/Abacus/ajohnson/hbt/<sim name>). Both steps use --skip-existing (outputs are written to
+#   *.tmp and renamed), so a killed job is simply resubmitted.
+# Memory: ~64 B/particle per epoch in flight (28 GB for 756^3); the scripts size their worker
+#   pools from the node's RAM and halve them on OOM.
+
+#PBS -A Abacus
+#PBS -N hbt_prep
+#PBS -k doe
+#PBS -q capacity
+#PBS -j oe
+#PBS -l select=1
+#PBS -l walltime=04:00:00
+#PBS -l filesystems=home_fs:flare_fs
+#PBS -l place=scatter
+#PBS -o analysis_data/
+
+cd $HOME/abacus
+. env/aurora.sh
+cd $HOME/MAP_analysis
+
+: "${SIMDIR:?give -v SIMDIR=<sim output dir>}"
+OUT=${OUT:-/flare/Abacus/ajohnson/hbt/$(basename $SIMDIR)}
+set -e
+# a sim job can exit 0 at a checkpoint before the end; hbt.conf's MaxSnapshotIndex comes from the
+# epochs present, so converting a partial run would silently truncate HBT
+grep -q "Simulation completed successfully" "$SIMDIR/status.log" || {
+    echo "refusing: $SIMDIR/status.log does not report completion" >&2; exit 1; }
+
+echo "$(date): convert $SIMDIR -> $OUT"
+python utilities/abacus_to_hbt.py "$SIMDIR" "$OUT" --epochs all --format swiftsim --skip-existing
+echo "$(date): FOF labels"
+python utilities/abacus_fof.py "$OUT" --epochs all --inplace --skip-existing
+grep -q "^SnapshotFormat swiftsim" "$OUT/hbt.conf"
+echo "$(date): done; $(ls -d $OUT/snapshots/snapshot_* | wc -l) snapshots, hbt.conf:"
+cat "$OUT/hbt.conf"

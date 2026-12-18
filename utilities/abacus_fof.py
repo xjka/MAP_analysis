@@ -228,7 +228,10 @@ def read_positions(out, snapid, threads=4):
     for f in files:
         with h5py.File(f, "r") as h:
             counts.append(int(h["Header"].attrs["NumPart_ThisFile"][DM]))
-            box = float(h["Header"].attrs["BoxSize"])
+            # scalar in the apostle layout, a (cubic) 3-vector in the swiftsim layout
+            b = np.ravel(h["Header"].attrs["BoxSize"]).astype(float)
+            assert np.all(b == b[0]), f"non-cubic BoxSize {b} in {f}"
+            box = float(b[0])
     edges = np.concatenate([[0], np.cumsum(counts)])
     pos = np.empty((int(edges[-1]), 3), np.float32)
 
